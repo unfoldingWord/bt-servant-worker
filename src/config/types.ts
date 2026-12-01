@@ -57,6 +57,12 @@ export interface Env {
    * turn (no filters, no notes, streaming unchanged).
    */
   RELAY_SERVER_IDS?: string;
+  /**
+   * Comma-separated mode slugs in which relay may be active (#462). A listed
+   * former slug matches while the mode keeps it as an alias. Empty/unset ⇒
+   * relay inactive for every turn.
+   */
+  RELAY_MODES?: string;
 
   // Queue configuration (optional - has defaults)
   MAX_QUEUE_DEPTH?: string;

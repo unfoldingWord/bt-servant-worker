@@ -5,8 +5,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   parseRelayBlocks,
+  parseRelayModes,
   parseRelayServerIds,
   isRelayActive,
+  type RelayScope,
   RelayCollector,
   RelayRegistry,
   RelayStreamFilter,
@@ -46,14 +48,53 @@ describe('switch', () => {
     expect(parseRelayServerIds(' a ,b,  c ')).toEqual(['a', 'b', 'c']);
   });
 
+  it('parses RELAY_MODES', () => {
+    expect(parseRelayModes(undefined)).toEqual([]);
+    expect(parseRelayModes('')).toEqual([]);
+    expect(parseRelayModes(' obs , mast ')).toEqual(['obs', 'mast']);
+  });
+
+  const catalog = {
+    tools: [{ name: 't', description: '', inputSchema: {}, serverId: 'obs' }],
+    serverMap: new Map(),
+  } as unknown as ToolCatalog;
+  const scope = (over: Partial<RelayScope> = {}): RelayScope => ({
+    serverIds: ['obs'],
+    modes: ['study'],
+    activeMode: 'study',
+    availableModes: [{ name: 'study' }],
+    ...over,
+  });
+
   it('is active only when the catalog has a tool from a listed server', () => {
-    const catalog = {
-      tools: [{ name: 't', description: '', inputSchema: {}, serverId: 'obs' }],
-      serverMap: new Map(),
-    } as unknown as ToolCatalog;
-    expect(isRelayActive([], catalog)).toBe(false);
-    expect(isRelayActive(['other'], catalog)).toBe(false);
-    expect(isRelayActive(['obs'], catalog)).toBe(true);
+    expect(isRelayActive(scope({ serverIds: [] }), catalog)).toBe(false);
+    expect(isRelayActive(scope({ serverIds: ['other'] }), catalog)).toBe(false);
+    expect(isRelayActive(scope(), catalog)).toBe(true);
+  });
+
+  it('is active only in a listed mode', () => {
+    expect(isRelayActive(scope({ modes: [] }), catalog)).toBe(false);
+    expect(isRelayActive(scope({ modes: ['other'] }), catalog)).toBe(false);
+    expect(isRelayActive(scope({ activeMode: undefined }), catalog)).toBe(false);
+  });
+
+  it('matches a listed former slug through the current mode aliases', () => {
+    const renamed = scope({
+      modes: ['old-study'],
+      activeMode: 'study',
+      availableModes: [{ name: 'study', aliases: ['old-study'] }],
+    });
+    expect(isRelayActive(renamed, catalog)).toBe(true);
+    expect(isRelayActive({ ...renamed, availableModes: [{ name: 'study' }] }, catalog)).toBe(false);
+  });
+
+  it('accepts an entry equal to the active mode when no available mode owns it', () => {
+    expect(isRelayActive(scope({ availableModes: [] }), catalog)).toBe(true);
+  });
+
+  it('rejects an entry owned by another mode even if it equals the active name', () => {
+    const owned = scope({ availableModes: [{ name: 'other', aliases: ['study'] }] });
+    expect(isRelayActive(owned, catalog)).toBe(false);
   });
 });
 

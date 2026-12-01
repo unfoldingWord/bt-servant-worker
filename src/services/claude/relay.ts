@@ -7,6 +7,7 @@
  */
 
 import type { ToolCatalog } from '../mcp/types.js';
+import { findModeBySlug, type PromptMode } from '../../types/prompt-overrides.js';
 
 /** Minimal logger surface used by relay (avoids coupling to RequestLogger internals). */
 export interface RelayLogger {
@@ -43,8 +44,7 @@ function isTokenPrefix(buf: string): boolean {
   );
 }
 
-/** Parse `RELAY_SERVER_IDS` (comma-separated, whitespace trimmed). */
-export function parseRelayServerIds(raw: string | undefined): string[] {
+function parseList(raw: string | undefined): string[] {
   if (!raw) return [];
   return raw
     .split(',')
@@ -52,12 +52,50 @@ export function parseRelayServerIds(raw: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
+/** Parse `RELAY_SERVER_IDS` (comma-separated, whitespace trimmed). */
+export function parseRelayServerIds(raw: string | undefined): string[] {
+  return parseList(raw);
+}
+
+/** Parse `RELAY_MODES` (comma-separated mode slugs, whitespace trimmed). */
+export function parseRelayModes(raw: string | undefined): string[] {
+  return parseList(raw);
+}
+
+/** What decides whether relay is active for a turn. */
+export interface RelayScope {
+  /** Parsed `RELAY_SERVER_IDS`. */
+  serverIds: readonly string[];
+  /** Parsed `RELAY_MODES`. */
+  modes: readonly string[];
+  /** The turn's active mode (canonical slug). */
+  activeMode: string | undefined;
+  /** The user's modes, so a listed former slug matches through `aliases`. */
+  availableModes: PromptMode[];
+}
+
 /**
- * Relay is active for a turn when the env list is non-empty and the catalog
- * offers at least one tool from a listed server. Fixed for the turn.
+ * A listed entry matches the active mode when the mode that owns it (by name
+ * or alias) is the active mode, or, when no available mode owns it, when it
+ * equals the active mode's name.
  */
-export function isRelayActive(serverIds: readonly string[], catalog: ToolCatalog): boolean {
-  const allowed = new Set(serverIds);
+function isRelayModeListed(scope: RelayScope): boolean {
+  const { activeMode } = scope;
+  if (!activeMode) return false;
+  return scope.modes.some((entry) => {
+    const owner = findModeBySlug(scope.availableModes, entry);
+    return owner ? owner.name === activeMode : entry === activeMode;
+  });
+}
+
+/**
+ * Relay is active for a turn when the active mode is listed in `RELAY_MODES`
+ * and the catalog offers at least one tool from a server in
+ * `RELAY_SERVER_IDS`. Fixed for the turn.
+ */
+export function isRelayActive(scope: RelayScope, catalog: ToolCatalog): boolean {
+  if (!isRelayModeListed(scope)) return false;
+  const allowed = new Set(scope.serverIds);
   return catalog.tools.some((t) => allowed.has(t.serverId));
 }
 

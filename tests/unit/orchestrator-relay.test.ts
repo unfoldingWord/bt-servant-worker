@@ -32,8 +32,13 @@ import {
   buildSSEBody,
   buildSSEBodyWithTextChunks,
   webhookTextBodies,
+  RELAY_MODE,
+  RELAY_ON_ENV,
+  relayModeContext,
   type LoggedEvent,
 } from './relay-test-helpers.js';
+import type { Env } from '../../src/config/types.js';
+import type { ModeContext } from '../../src/types/prompt-overrides.js';
 
 vi.mock('@anthropic-ai/sdk', () => ({ default: vi.fn() }));
 
@@ -160,7 +165,7 @@ describe('active: expand and note', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -189,11 +194,101 @@ describe('active: server not listed', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'other-server' },
+        env: { ...RELAY_ON_ENV, RELAY_SERVER_IDS: 'other-server' },
         callbacks: progressCallbacks([]),
       })
     );
     expect(result.responses).toEqual(['{{relay:obs-en-01-05-observation}}']);
+  });
+});
+
+/** Two rounds: a tool call publishing `panel`, then text using its token. */
+async function runPanelTurn(overrides: {
+  env: Partial<Env>;
+  modeContext?: ModeContext | undefined;
+}) {
+  callMCPToolMock.mockResolvedValue(mcpRelayResult('panel', 'SECRET'));
+  const progress: string[] = [];
+  const outbound: Array<Array<{ role: string; content: unknown }>> = [];
+  captureOutboundSSE(
+    [
+      createMockMessage('m1', 'tool_use', [
+        {
+          type: 'tool_use',
+          id: 't1',
+          name: 'fetch_obs_study_manual',
+          input: {},
+        } as Anthropic.ContentBlock,
+        { type: 'text', text: 'See {{relay:panel}}' } as Anthropic.ContentBlock,
+      ]),
+      createMockMessage('m2', 'end_turn', [{ type: 'text', text: 'Done {{relay:panel}}' }]),
+    ],
+    outbound,
+    true
+  );
+  const result = await orchestrate(
+    'hi',
+    baseOpts(createMockLogger(), { ...overrides, callbacks: progressCallbacks(progress) })
+  );
+  return { result, progress, outbound };
+}
+
+const PANEL_RAW_PROGRESS = [
+  ...'See {{relay:panel}}'.split(''),
+  '\n',
+  ...'Done {{relay:panel}}'.split(''),
+];
+
+describe('RELAY_MODES', () => {
+  it('is active when the server and the active mode are both listed', async () => {
+    const { result, progress, outbound } = await runPanelTurn({ env: RELAY_ON_ENV });
+    expect(result.responses).toEqual(['See ', 'Done SECRET']);
+    expect(progress.join('')).toBe(result.responses.join('\n'));
+    expect(JSON.stringify(outbound[1])).toContain('Relay blocks from this tool call');
+  });
+
+  it('is inactive in an unlisted mode, byte-identical to relay off', async () => {
+    const modes = [{ name: 'other-mode' }, { name: RELAY_MODE }];
+    const off = await runPanelTurn({
+      env: {},
+      modeContext: relayModeContext('other-mode', modes),
+    });
+    const unlisted = await runPanelTurn({
+      env: RELAY_ON_ENV,
+      modeContext: relayModeContext('other-mode', modes),
+    });
+    expect(off.progress).toEqual(PANEL_RAW_PROGRESS);
+    expect(unlisted.progress).toEqual(off.progress);
+    expect(unlisted.result.responses).toEqual(off.result.responses);
+    expect(JSON.stringify(unlisted.outbound)).toBe(JSON.stringify(off.outbound));
+    expect(JSON.stringify(unlisted.outbound[1])).not.toContain('Relay blocks from this tool call');
+  });
+
+  it('is inactive when RELAY_MODES is empty', async () => {
+    const { result, progress, outbound } = await runPanelTurn({
+      env: { ...RELAY_ON_ENV, RELAY_MODES: '' },
+    });
+    expect(progress).toEqual(PANEL_RAW_PROGRESS);
+    expect(result.responses).toEqual(['See {{relay:panel}}', 'Done {{relay:panel}}']);
+    expect(JSON.stringify(outbound[1])).not.toContain('Relay blocks from this tool call');
+  });
+
+  it('matches a mode listed under its old name kept as an alias', async () => {
+    const { result } = await runPanelTurn({
+      env: { ...RELAY_ON_ENV, RELAY_MODES: 'old-obs-study' },
+      modeContext: relayModeContext(RELAY_MODE, [{ name: RELAY_MODE, aliases: ['old-obs-study'] }]),
+    });
+    expect(result.responses).toEqual(['See ', 'Done SECRET']);
+  });
+
+  it.each([
+    ['no mode context', undefined],
+    ['no active mode', { ...relayModeContext(), activeModeName: undefined }],
+  ])('is inactive with %s', async (_label, modeContext) => {
+    const { result, progress, outbound } = await runPanelTurn({ env: RELAY_ON_ENV, modeContext });
+    expect(progress).toEqual(PANEL_RAW_PROGRESS);
+    expect(result.responses).toEqual(['See {{relay:panel}}', 'Done {{relay:panel}}']);
+    expect(JSON.stringify(outbound[1])).not.toContain('Relay blocks from this tool call');
   });
 });
 
@@ -237,7 +332,7 @@ describe('active: parallel tools', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         catalog,
         callbacks: progressCallbacks([]),
       })
@@ -279,7 +374,7 @@ describe('active: #410 separator', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -296,7 +391,7 @@ describe('active: whitespace-only blocks', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -324,7 +419,7 @@ describe('active: whitespace-only blocks', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -345,7 +440,7 @@ function executeCodeTool(id: string): Anthropic.ContentBlock {
 
 function relayOnOpts(logger = createMockLogger(), extraEnv: Record<string, string> = {}) {
   return baseOpts(logger, {
-    env: { RELAY_SERVER_IDS: 'obs-5m-mcp', ...extraEnv },
+    env: { ...RELAY_ON_ENV, ...extraEnv },
     callbacks: progressCallbacks([]),
   });
 }
@@ -430,7 +525,7 @@ describe('webhook iteration deltas', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(logger, {
-        env: { ANTHROPIC_API_KEY: 'test-key', RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: { ANTHROPIC_API_KEY: 'test-key', ...RELAY_ON_ENV },
         callbacks,
       })
     );
@@ -460,7 +555,7 @@ describe('active: empty-answer notice', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(logs), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -488,7 +583,7 @@ describe('active: empty-answer notice', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -516,7 +611,7 @@ describe('active: truncation notice after a held separator', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -598,7 +693,7 @@ describe('active: trailing whitespace + webhook reconstruction (C2)', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(logger, {
-        env: { ANTHROPIC_API_KEY: 'test-key', RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: { ANTHROPIC_API_KEY: 'test-key', ...RELAY_ON_ENV },
         callbacks,
       })
     );
@@ -624,7 +719,7 @@ describe('active: id from another turn', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -671,7 +766,7 @@ describe('active: note after tool error', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         catalog,
         callbacks: progressCallbacks([]),
       })
@@ -714,7 +809,7 @@ describe('active: parallel execute_code notes', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks([]),
       })
     );
@@ -747,7 +842,7 @@ describe('active: TTS input uses expanded final round', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks([]),
       })
     );
@@ -787,7 +882,7 @@ describe('active: stalled cut token', () => {
     const pending = orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks([]),
       })
     );
@@ -802,6 +897,57 @@ describe('active: stalled cut token', () => {
   });
 });
 
+/** Stall a stream after one text delta; returns whether the turn succeeded and the logs. */
+async function stallAfterText(text: string) {
+  vi.useFakeTimers();
+  const logs: LoggedEvent[] = [];
+  const frames = [
+    sseFrame({
+      type: 'message_start',
+      message: {
+        id: 'm1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-test',
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    }),
+    sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }),
+  ];
+  mockTimedSSEFrames(frames, { gapMs: 1_000, close: false });
+  const settled = orchestrate(
+    'hi',
+    baseOpts(createMockLogger(logs), { env: RELAY_ON_ENV, callbacks: progressCallbacks([]) })
+  ).then(
+    (r) => ({ ok: true as const, r }),
+    (e: unknown) => ({ ok: false as const, e })
+  );
+  await vi.advanceTimersByTimeAsync(60_000);
+  const outcome = await settled;
+  vi.useRealTimers();
+  const truncated = logs.filter((l) => l.event === 'relay_truncated_token');
+  return { outcome, truncated };
+}
+
+describe('active: cut token logged on stream abort', () => {
+  it('logs relay_truncated_token once when the partial is not deliverable', async () => {
+    const { outcome, truncated } = await stallAfterText('{{relay:panel');
+    expect(outcome.ok).toBe(false);
+    expect(truncated).toHaveLength(1);
+  });
+
+  it('logs it exactly once when the partial is delivered', async () => {
+    const { outcome, truncated } = await stallAfterText('Hello {{relay:panel');
+    expect(outcome.ok).toBe(true);
+    expect(outcome.ok && outcome.r.responses[0]).toBe('Hello ');
+    expect(truncated).toHaveLength(1);
+  });
+});
+
 describe('active: max_tokens with cut token', () => {
   it('keeps the truncation notice path', async () => {
     const progress: string[] = [];
@@ -811,7 +957,7 @@ describe('active: max_tokens with cut token', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );
@@ -839,7 +985,7 @@ describe('active: clean EOF flushes retained filter state', () => {
     const result = await orchestrate(
       'hi',
       baseOpts(createMockLogger(), {
-        env: { RELAY_SERVER_IDS: 'obs-5m-mcp' },
+        env: RELAY_ON_ENV,
         callbacks: progressCallbacks(progress),
       })
     );

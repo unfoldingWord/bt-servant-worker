@@ -14,6 +14,7 @@ import type { ToolCatalog } from '../../src/services/mcp/types.js';
 import type { RequestLogger } from '../../src/utils/logger.js';
 import type { Env } from '../../src/config/types.js';
 import type { StreamCallbacks } from '../../src/types/engine.js';
+import type { ChatMode, ModeContext } from '../../src/types/prompt-overrides.js';
 
 export interface LoggedEvent {
   event: string;
@@ -245,12 +246,26 @@ export function captureOutboundSSE(
   });
 }
 
+/** The mode the relay tests run in unless a test passes its own mode context. */
+export const RELAY_MODE = 'obs-study';
+
+/** Env that turns relay on for {@link obsCatalog} in {@link RELAY_MODE}. */
+export const RELAY_ON_ENV = { RELAY_SERVER_IDS: 'obs-5m-mcp', RELAY_MODES: RELAY_MODE };
+
+export function relayModeContext(
+  activeModeName: string | undefined = RELAY_MODE,
+  availableModes: ChatMode[] = [{ name: RELAY_MODE }]
+): ModeContext {
+  return { availableModes, activeModeName, setSelectedMode: vi.fn(async () => {}) };
+}
+
 export function baseOpts(
   logger: RequestLogger,
   overrides: {
     env?: Partial<Env>;
     catalog?: ToolCatalog;
     callbacks?: StreamCallbacks;
+    modeContext?: ModeContext | undefined;
   } = {}
 ) {
   return {
@@ -258,6 +273,7 @@ export function baseOpts(
     catalog: overrides.catalog ?? obsCatalog(),
     history: [],
     preferences: { response_language: 'en', first_interaction: true },
+    modeContext: 'modeContext' in overrides ? overrides.modeContext : relayModeContext(),
     logger,
     callbacks: overrides.callbacks,
   };

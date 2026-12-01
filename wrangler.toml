@@ -57,6 +57,8 @@ ADMIN_KEY_REQUIRED = "true"
 # `_meta["bt/relay"]` blocks. Empty = off (default). Do not enable in
 # production until staging has been validated with a concrete server id.
 RELAY_SERVER_IDS = ""
+# Verbatim relay (#462): comma-separated mode slugs where relay may run. Empty = off.
+RELAY_MODES = ""
 
 # KV Namespaces
 [[kv_namespaces]]
@@ -152,6 +154,8 @@ WHATSAPP_NUMBER = "15558196461"
 ADMIN_KEY_REQUIRED = "true"
 # Verbatim relay (#462): empty until the staging server id of obs-5m-mcp is confirmed.
 RELAY_SERVER_IDS = ""
+# Verbatim relay (#462): mode slugs where relay may run; empty until the staging mode is chosen.
+RELAY_MODES = ""
 # Model fallback chain (#403), last tier: a non-Claude model via OpenRouter. Set
 # on staging first so its answers can be checked (quality, theology) with the
 # FALLBACK_FORCE_ROUTE drill before production gets a value. Needs the

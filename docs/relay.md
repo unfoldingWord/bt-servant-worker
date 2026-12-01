@@ -34,12 +34,21 @@ text block (`{{relay:` / `{{relay:partial`) are removed.
 ## Who is trusted
 
 Only servers listed in `RELAY_SERVER_IDS` (comma-separated env var; whitespace
-trimmed) may contribute blocks. Relay is **active for a turn** when:
+trimmed) may contribute blocks. Relay is **active for a turn** when all of
+these hold:
 
-1. that list is non-empty, and
-2. the turn’s tool catalog includes at least one tool from a listed server.
+1. `RELAY_SERVER_IDS` is non-empty,
+2. the turn’s tool catalog includes at least one tool from a listed server, and
+3. the turn’s active mode is listed in `RELAY_MODES` (comma-separated mode
+   slugs; whitespace trimmed). A turn with no active mode is never active.
 
-Activation is per **org catalog**, not per chat mode. When inactive, no filter
+A `RELAY_MODES` entry matches the active mode by the mode’s canonical name or
+any of its aliases. A renamed mode keeps matching under its old name only while
+that old name stays an alias; otherwise `RELAY_MODES` has to be updated by hand.
+An entry that no available mode owns still matches when it equals the active
+mode’s name exactly.
+
+When either env var is empty or unset, or the other conditions fail, no filter
 is created: `progress`, `responses`, and `tool_result` bytes are unchanged,
 including text that happens to contain `{{relay:…}}`.
 
@@ -82,18 +91,18 @@ are discarded (`relay_late_block`); their ids are never registered or noted.
 
 ## Log events (`relay_*`)
 
-| Event                   | Meaning                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| `relay_invalid_block`   | One or more `_meta["bt/relay"]` items failed shape/id checks (`dropped` count) |
-| `relay_late_block`      | Block arrived after its collector closed (late host call)                      |
-| `relay_id_conflict`     | Same id registered twice with different text; first wins                       |
-| `relay_limit_exceeded`  | Block rejected: 200 ids or 64 KiB already reached                              |
-| `relay_unknown_id`      | Token id was not in the turn registry                                          |
-| `relay_repeated_id`     | Same id used twice inside one text block                                       |
-| `relay_truncated_token` | Incomplete `{{relay:…` at end of a text block (removed)                        |
-| `relay_empty_answer`    | Final round’s raw text was non-blank but expanded to nothing; notice delivered |
+| Event                   | Meaning                                                                                                                                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `relay_invalid_block`   | One or more `_meta["bt/relay"]` items failed shape/id checks (`dropped` count)                                                                                                                                   |
+| `relay_late_block`      | Block arrived after its collector closed (late host call)                                                                                                                                                        |
+| `relay_id_conflict`     | Same id registered twice with different text; first wins                                                                                                                                                         |
+| `relay_limit_exceeded`  | Block rejected: 200 ids or 64 KiB already reached                                                                                                                                                                |
+| `relay_unknown_id`      | Token id was not in the turn registry                                                                                                                                                                            |
+| `relay_repeated_id`     | Same id used twice inside one text block                                                                                                                                                                         |
+| `relay_truncated_token` | Incomplete `{{relay:…` at end of a text block (removed). Also logged when a stream is cut off with no deliverable partial, once per text block open at the abort that ended on a cut token (`stream_abort_kind`) |
+| `relay_empty_answer`    | Final round’s raw text was non-blank but expanded to nothing; notice delivered                                                                                                                                   |
 
 ## Related
 
-- Worker env: `RELAY_SERVER_IDS` in `wrangler.toml` (`[vars]` and staging).
+- Worker env: `RELAY_SERVER_IDS` and `RELAY_MODES` in `wrangler.toml` (`[vars]` and staging).
 - MCP budget `_meta` fields: [mcp-integration-guidelines.md](./mcp-integration-guidelines.md).

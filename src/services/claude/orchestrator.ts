@@ -80,6 +80,7 @@ import {
   formatRelayNote,
   isRelayActive,
   parseRelayBlocks,
+  parseRelayModes,
   parseRelayServerIds,
   RelayCollector,
   RelayRegistry,
@@ -1788,13 +1789,21 @@ export class ClaudeStreamAbortedError extends Error {
   readonly abortKind: StreamAbortKind;
   readonly partial: Anthropic.Message | undefined;
   readonly bytesReceived: number;
+  /** Text blocks open at the abort whose relay filter removed a cut token (#462). */
+  readonly relayTruncatedTokens: number;
 
-  constructor(abortKind: StreamAbortKind, partial: Anthropic.Message | undefined, bytes: number) {
+  constructor(
+    abortKind: StreamAbortKind,
+    partial: Anthropic.Message | undefined,
+    bytes: number,
+    relayTruncatedTokens = 0
+  ) {
     super(`Claude stream aborted (${abortKind} timeout) before completing`);
     this.name = 'ClaudeStreamAbortedError';
     this.abortKind = abortKind;
     this.partial = partial;
     this.bytesReceived = bytes;
+    this.relayTruncatedTokens = relayTruncatedTokens;
   }
 }
 
@@ -1851,7 +1860,7 @@ function abortSSEStream(
 ): never {
   // Flush open relay filters before the throw so truncated-token cleanup and
   // any retained prefix reach onProgress ahead of finishTruncatedAnswer (#462).
-  endAllRelayBlocks(state.relay);
+  const relayTruncatedTokens = endAllRelayBlocks(state.relay);
   // Only the attempt guard aborts this signal, so a kind is always recorded;
   // `deadline` is the defensive fallback.
   const kind = detail.watch.abortKind() ?? 'deadline';
@@ -1871,7 +1880,7 @@ function abortSSEStream(
       error: error instanceof Error ? error.message : String(error),
     });
   });
-  throw new ClaudeStreamAbortedError(kind, state.message, stats.bytes);
+  throw new ClaudeStreamAbortedError(kind, state.message, stats.bytes, relayTruncatedTokens);
 }
 
 /** Emit filtered progress, releasing a pending inter-round separator first. */
@@ -1911,17 +1920,29 @@ function releaseRelayText(relay: RelaySSEState, block: RelayBlockStream, text: s
   block.held = '';
 }
 
-/** End of a text block: flush its filter; whitespace still held is dropped. */
-function endRelayBlock(relay: RelaySSEState | undefined, index: number): void {
+/**
+ * End of a text block: flush its filter; whitespace still held is dropped.
+ * Returns whether the flush removed a cut `{{relay:…` token.
+ */
+function endRelayBlock(relay: RelaySSEState | undefined, index: number): boolean {
   const block = relay?.blocks.get(index);
-  if (!relay || !block) return;
+  if (!relay || !block) return false;
   relay.blocks.delete(index);
-  releaseRelayText(relay, block, block.filter.flush().text);
+  const { text, events } = block.filter.flush();
+  releaseRelayText(relay, block, text);
+  return events.some((e) => e.type === 'truncated_token');
 }
 
-/** End of the stream (clean or aborted): close every open block. */
-function endAllRelayBlocks(relay: RelaySSEState | undefined): void {
-  for (const index of [...(relay?.blocks.keys() ?? [])]) endRelayBlock(relay, index);
+/**
+ * End of the stream (clean or aborted): close every open block. Returns how
+ * many of them ended on a cut token.
+ */
+function endAllRelayBlocks(relay: RelaySSEState | undefined): number {
+  let cut = 0;
+  for (const index of [...(relay?.blocks.keys() ?? [])]) {
+    if (endRelayBlock(relay, index)) cut += 1;
+  }
+  return cut;
 }
 
 /** A chunk arrived: re-arm the stall timer and run the per-chunk hook (#481). */
@@ -2137,6 +2158,17 @@ function recordStreamAbort(
   });
 }
 
+/**
+ * A cut-off stream whose partial is not delivered never reaches
+ * {@link expandTurnText}, so its cut relay tokens are logged here, once per
+ * text block (#462). A delivered partial is logged by `expandTurnText` instead.
+ */
+function logAbortedRelayTokens(ctx: OrchestrationContext, error: ClaudeStreamAbortedError): void {
+  for (let i = 0; i < error.relayTruncatedTokens; i += 1) {
+    ctx.logger.warn('relay_truncated_token', { stream_abort_kind: error.abortKind });
+  }
+}
+
 /** Deliver a cut-off final answer as the iteration's response (#481). */
 function acceptPartialResponse(
   ctx: OrchestrationContext,
@@ -2180,7 +2212,10 @@ async function callClaudeForIteration(
       const aborted = error as ClaudeStreamAbortedError;
       return acceptPartialResponse(ctx, aborted, partial, { iteration, callStart });
     }
-    if (error instanceof ClaudeStreamAbortedError) recordStreamAbort(ctx, error, 'failed');
+    if (error instanceof ClaudeStreamAbortedError) {
+      recordStreamAbort(ctx, error, 'failed');
+      logAbortedRelayTokens(ctx, error);
+    }
     const route = currentRoute(ctx).id;
     recordMetric('claude_fetch_duration_ms', Date.now() - callStart, { status: 'error', route });
     countMetric('claude_fetch_total', {
@@ -2745,11 +2780,18 @@ function defaultRouteHealthStore(env: Env, logger: RequestLogger): RouteHealthSt
 
 function relayContextFields(
   env: Env,
-  catalog: ToolCatalog
+  catalog: ToolCatalog,
+  modeContext: ModeContext | undefined
 ): Pick<OrchestrationContext, 'relay' | 'relayServerIds' | 'pendingRelaySeparator'> {
   const relayServerIds = parseRelayServerIds(env.RELAY_SERVER_IDS);
+  const scope = {
+    serverIds: relayServerIds,
+    modes: parseRelayModes(env.RELAY_MODES),
+    activeMode: modeContext?.activeModeName,
+    availableModes: modeContext?.availableModes ?? [],
+  };
   return {
-    relay: isRelayActive(relayServerIds, catalog) ? new RelayRegistry() : undefined,
+    relay: isRelayActive(scope, catalog) ? new RelayRegistry() : undefined,
     relayServerIds,
     pendingRelaySeparator: false,
   };
@@ -2791,7 +2833,7 @@ function createOrchestrationContext(
     turnStartedAt: options.turnStartedAt ?? Date.now(),
     lockRefresher: createLockRefresher(options.refreshLock, logger),
     telemetry: createTelemetryAccumulator(),
-    ...relayContextFields(env, catalog),
+    ...relayContextFields(env, catalog, options.modeContext),
     catalog,
     logger,
     callbacks,
