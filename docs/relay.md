@@ -49,11 +49,18 @@ that old name stays an alias; otherwise `RELAY_MODES` has to be updated by hand.
 An entry that no available mode owns still matches when it equals the active
 mode’s name exactly.
 
-In this codebase, cross-org published modes are qualified (`<org>/<slug>`), so
-a bare entry like `obs-study` does not match `uw/obs-study` unless that foreign
-mode explicitly keeps `obs-study` as an alias. Because matching is by mode name,
-the same entry can activate relay in any org whose active mode resolves to that
-name and whose catalog contains at least one listed server.
+Cross-org modes: a request sees its own (home) org's modes as stored, with bare
+names and bare aliases, plus every other org's published modes with both the
+name and each alias qualified as `<orgslug>/<slug>` (`src/utils/cross-org-modes.ts`;
+`<orgslug>` is the org name lowercased, with every run of other characters
+turned into `-`). No foreign mode ever carries a bare name or alias, so:
+
+- A bare entry such as `obs-study` never matches a foreign mode. It matches the
+  home-org mode with that name or alias, in every org: each request is checked
+  against its own org's modes, and relay turns on when that org's catalog has a
+  listed server.
+- A foreign mode matches only a qualified entry: `<orgslug>/<slug>`, or
+  `<orgslug>/<old-slug>` when that old slug is one of the mode's aliases.
 
 When either env var is empty or unset, or the other conditions fail, no filter
 is created: `progress`, `responses`, and `tool_result` bytes are unchanged,

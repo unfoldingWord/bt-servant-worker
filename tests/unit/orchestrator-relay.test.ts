@@ -375,8 +375,15 @@ function mockTrustedAndUntrustedRelayResults(): void {
   });
 }
 
+function expectBothServersCalled(): void {
+  const calledTools = callMCPToolMock.mock.calls.map((call) => call[1] as string);
+  expect(calledTools).toContain('trusted_tool');
+  expect(calledTools).toContain('untrusted_tool');
+}
+
 async function runPerServerDirectToolTurn() {
   mockTrustedAndUntrustedRelayResults();
+  const progress: string[] = [];
   const outbound: Array<Array<{ role: string; content: unknown }>> = [];
   captureOutboundSSE(
     [
@@ -405,14 +412,15 @@ async function runPerServerDirectToolTurn() {
     baseOpts(createMockLogger(), {
       env: RELAY_ON_ENV,
       catalog: twoServerCatalog(),
-      callbacks: progressCallbacks([]),
+      callbacks: progressCallbacks(progress),
     })
   );
-  return { result, outbound };
+  return { result, progress, outbound };
 }
 
 async function runPerServerExecuteCodeTurn() {
   mockTrustedAndUntrustedRelayResults();
+  const progress: string[] = [];
   const outbound: Array<Array<{ role: string; content: unknown }>> = [];
   captureOutboundSSE(
     [
@@ -435,29 +443,35 @@ async function runPerServerExecuteCodeTurn() {
     baseOpts(createMockLogger(), {
       env: RELAY_ON_ENV,
       catalog: twoServerCatalog(),
-      callbacks: progressCallbacks([]),
+      callbacks: progressCallbacks(progress),
     })
   );
-  return { result, outbound };
+  return { result, progress, outbound };
 }
 
 describe('active: per-server trust gate', () => {
   it('registers only ids from listed servers in a mixed tool round', async () => {
-    const { result, outbound } = await runPerServerDirectToolTurn();
+    const { result, progress, outbound } = await runPerServerDirectToolTurn();
+    expectBothServersCalled();
     expect(result.responses).toEqual(['A+']);
+    expect(progress.join('')).toBe('A+');
     const secondCall = outbound[1] ?? [];
     const trustedResult = toolResultContentForToolUse(secondCall, 't-trusted');
     const untrustedResult = toolResultContentForToolUse(secondCall, 't-untrusted');
-    expect(trustedResult).toContain('{{relay:id-a}}');
+    expect(trustedResult).toContain('Relay blocks from this tool call');
+    expect(trustedResult.endsWith(formatRelayNote(['id-a']))).toBe(true);
+    expect(trustedResult).not.toContain('{{relay:id-b}}');
     expect(untrustedResult).not.toContain('Relay blocks from this tool call');
     expect(untrustedResult).not.toContain('{{relay:id-b}}');
   });
 
   it('keeps the same trust gate for host calls inside execute_code', async () => {
-    const { result, outbound } = await runPerServerExecuteCodeTurn();
+    const { result, progress, outbound } = await runPerServerExecuteCodeTurn();
+    expectBothServersCalled();
     expect(result.responses).toEqual(['A/']);
+    expect(progress.join('')).toBe('A/');
     const executeCodeResult = toolResultContentForToolUse(outbound[1] ?? [], 't-exec');
-    expect(executeCodeResult).toContain('{{relay:id-a}}');
+    expect(executeCodeResult.endsWith(formatRelayNote(['id-a']))).toBe(true);
     expect(executeCodeResult).not.toContain('{{relay:id-b}}');
   });
 });
