@@ -34,19 +34,26 @@ text block (`{{relay:` / `{{relay:partial`) are removed.
 ## Who is trusted
 
 Only servers listed in `RELAY_SERVER_IDS` (comma-separated env var; whitespace
-trimmed) may contribute blocks. Relay is **active for a turn** when all of
-these hold:
+trimmed) may contribute blocks. `RELAY_MODES` is one worker-wide allowlist
+(comma-separated mode slugs) matched against the turn's active mode name. Relay
+is **active for a turn** when all of these hold:
 
 1. `RELAY_SERVER_IDS` is non-empty,
 2. the turn’s tool catalog includes at least one tool from a listed server, and
-3. the turn’s active mode is listed in `RELAY_MODES` (comma-separated mode
-   slugs; whitespace trimmed). A turn with no active mode is never active.
+3. the turn’s active mode is listed in `RELAY_MODES`. A turn with no active
+   mode is never active.
 
 A `RELAY_MODES` entry matches the active mode by the mode’s canonical name or
 any of its aliases. A renamed mode keeps matching under its old name only while
 that old name stays an alias; otherwise `RELAY_MODES` has to be updated by hand.
 An entry that no available mode owns still matches when it equals the active
 mode’s name exactly.
+
+In this codebase, cross-org published modes are qualified (`<org>/<slug>`), so
+a bare entry like `obs-study` does not match `uw/obs-study` unless that foreign
+mode explicitly keeps `obs-study` as an alias. Because matching is by mode name,
+the same entry can activate relay in any org whose active mode resolves to that
+name and whose catalog contains at least one listed server.
 
 When either env var is empty or unset, or the other conditions fail, no filter
 is created: `progress`, `responses`, and `tool_result` bytes are unchanged,
@@ -89,6 +96,10 @@ are discarded (`relay_late_block`); their ids are never registered or noted.
 | Unknown / repeated / cut tokens   | Removed (empty substitution)                                                          |
 | Final answer only unusable tokens | Localized `notice_relay_empty` (streamed and kept in `responses`)                     |
 
+In a relay-active turn, any `{{relay:<id>}}` that was not registered in that
+turn is removed, even when the model wrote it intentionally as a literal example
+while explaining the syntax.
+
 ## Log events (`relay_*`)
 
 | Event                   | Meaning                                                                                                                                                                                                          |
@@ -106,3 +117,9 @@ are discarded (`relay_late_block`); their ids are never registered or noted.
 
 - Worker env: `RELAY_SERVER_IDS` and `RELAY_MODES` in `wrangler.toml` (`[vars]` and staging).
 - MCP budget `_meta` fields: [mcp-integration-guidelines.md](./mcp-integration-guidelines.md).
+
+## Rollout order
+
+Set `RELAY_SERVER_IDS` and `RELAY_MODES` in an environment before a mode prompt
+there asks the model to emit relay tokens. Where relay is off, tokens are not
+expanded and users will see literal `{{relay:…}}` text.

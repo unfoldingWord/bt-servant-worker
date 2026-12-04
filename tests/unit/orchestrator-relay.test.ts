@@ -233,13 +233,75 @@ async function runPanelTurn(overrides: {
   return { result, progress, outbound };
 }
 
+function twoServerCatalog(): ToolCatalog {
+  return {
+    tools: [
+      {
+        name: 'trusted_tool',
+        description: 'trusted tool',
+        inputSchema: { type: 'object' as const, properties: {} },
+        serverId: 'obs-5m-mcp',
+        serverUrl: 'https://trusted.invalid/mcp',
+      },
+      {
+        name: 'untrusted_tool',
+        description: 'untrusted tool',
+        inputSchema: { type: 'object' as const, properties: {} },
+        serverId: 'other-mcp',
+        serverUrl: 'https://other.invalid/mcp',
+      },
+    ],
+    serverMap: new Map([
+      [
+        'obs-5m-mcp',
+        {
+          id: 'obs-5m-mcp',
+          name: 'Trusted',
+          url: 'https://trusted.invalid/mcp',
+          enabled: true,
+          priority: 1,
+        },
+      ],
+      [
+        'other-mcp',
+        {
+          id: 'other-mcp',
+          name: 'Other',
+          url: 'https://other.invalid/mcp',
+          enabled: true,
+          priority: 1,
+        },
+      ],
+    ]),
+  } as ToolCatalog;
+}
+
+function toolResultContentForToolUse(
+  outboundCall: Array<{ role: string; content: unknown }>,
+  toolUseId: string
+): string {
+  const maybeBlocks = outboundCall.flatMap((message) =>
+    Array.isArray(message.content) ? message.content : []
+  );
+  const block = maybeBlocks.find(
+    (entry): entry is { type: string; tool_use_id?: string; content?: unknown } => {
+      if (typeof entry !== 'object' || entry === null) return false;
+      const candidate = entry as { type?: unknown; tool_use_id?: unknown };
+      return candidate.type === 'tool_result' && candidate.tool_use_id === toolUseId;
+    }
+  );
+  expect(block).toBeDefined();
+  expect(block.content).toBeTypeOf('string');
+  return block.content as string;
+}
+
 const PANEL_RAW_PROGRESS = [
   ...'See {{relay:panel}}'.split(''),
   '\n',
   ...'Done {{relay:panel}}'.split(''),
 ];
 
-describe('RELAY_MODES', () => {
+describe('RELAY_MODES: active cases', () => {
   it('is active when the server and the active mode are both listed', async () => {
     const { result, progress, outbound } = await runPanelTurn({ env: RELAY_ON_ENV });
     expect(result.responses).toEqual(['See ', 'Done SECRET']);
@@ -247,6 +309,16 @@ describe('RELAY_MODES', () => {
     expect(JSON.stringify(outbound[1])).toContain('Relay blocks from this tool call');
   });
 
+  it('matches a mode listed under its old name kept as an alias', async () => {
+    const { result } = await runPanelTurn({
+      env: { ...RELAY_ON_ENV, RELAY_MODES: 'old-obs-study' },
+      modeContext: relayModeContext(RELAY_MODE, [{ name: RELAY_MODE, aliases: ['old-obs-study'] }]),
+    });
+    expect(result.responses).toEqual(['See ', 'Done SECRET']);
+  });
+});
+
+describe('RELAY_MODES: inactive cases', () => {
   it('is inactive in an unlisted mode, byte-identical to relay off', async () => {
     const modes = [{ name: 'other-mode' }, { name: RELAY_MODE }];
     const off = await runPanelTurn({
@@ -273,12 +345,15 @@ describe('RELAY_MODES', () => {
     expect(JSON.stringify(outbound[1])).not.toContain('Relay blocks from this tool call');
   });
 
-  it('matches a mode listed under its old name kept as an alias', async () => {
-    const { result } = await runPanelTurn({
-      env: { ...RELAY_ON_ENV, RELAY_MODES: 'old-obs-study' },
-      modeContext: relayModeContext(RELAY_MODE, [{ name: RELAY_MODE, aliases: ['old-obs-study'] }]),
+  it('is inactive when RELAY_SERVER_IDS is empty even if RELAY_MODES is set', async () => {
+    const off = await runPanelTurn({ env: {} });
+    const noServers = await runPanelTurn({
+      env: { RELAY_SERVER_IDS: '', RELAY_MODES: RELAY_MODE },
     });
-    expect(result.responses).toEqual(['See ', 'Done SECRET']);
+    expect(noServers.progress).toEqual(off.progress);
+    expect(noServers.result.responses).toEqual(off.result.responses);
+    expect(JSON.stringify(noServers.outbound)).toBe(JSON.stringify(off.outbound));
+    expect(JSON.stringify(noServers.outbound[1])).not.toContain('Relay blocks from this tool call');
   });
 
   it.each([
@@ -289,6 +364,101 @@ describe('RELAY_MODES', () => {
     expect(progress).toEqual(PANEL_RAW_PROGRESS);
     expect(result.responses).toEqual(['See {{relay:panel}}', 'Done {{relay:panel}}']);
     expect(JSON.stringify(outbound[1])).not.toContain('Relay blocks from this tool call');
+  });
+});
+
+function mockTrustedAndUntrustedRelayResults(): void {
+  callMCPToolMock.mockImplementation(async (_server: unknown, toolName: string) => {
+    if (toolName === 'trusted_tool') return mcpRelayResult('id-a', 'A');
+    if (toolName === 'untrusted_tool') return mcpRelayResult('id-b', 'B');
+    throw new Error(`unexpected tool ${toolName}`);
+  });
+}
+
+async function runPerServerDirectToolTurn() {
+  mockTrustedAndUntrustedRelayResults();
+  const outbound: Array<Array<{ role: string; content: unknown }>> = [];
+  captureOutboundSSE(
+    [
+      createMockMessage('m1', 'tool_use', [
+        {
+          type: 'tool_use',
+          id: 't-trusted',
+          name: 'trusted_tool',
+          input: {},
+        } as Anthropic.ContentBlock,
+        {
+          type: 'tool_use',
+          id: 't-untrusted',
+          name: 'untrusted_tool',
+          input: {},
+        } as Anthropic.ContentBlock,
+      ]),
+      createMockMessage('m2', 'end_turn', [
+        { type: 'text', text: '{{relay:id-a}}+{{relay:id-b}}' } as Anthropic.ContentBlock,
+      ]),
+    ],
+    outbound
+  );
+  const result = await orchestrate(
+    'hi',
+    baseOpts(createMockLogger(), {
+      env: RELAY_ON_ENV,
+      catalog: twoServerCatalog(),
+      callbacks: progressCallbacks([]),
+    })
+  );
+  return { result, outbound };
+}
+
+async function runPerServerExecuteCodeTurn() {
+  mockTrustedAndUntrustedRelayResults();
+  const outbound: Array<Array<{ role: string; content: unknown }>> = [];
+  captureOutboundSSE(
+    [
+      createMockMessage('m1', 'tool_use', [
+        {
+          type: 'tool_use',
+          id: 't-exec',
+          name: 'execute_code',
+          input: { code: 'await trusted_tool({}); await untrusted_tool({}); __result__ = "ok";' },
+        } as Anthropic.ContentBlock,
+      ]),
+      createMockMessage('m2', 'end_turn', [
+        { type: 'text', text: '{{relay:id-a}}/{{relay:id-b}}' } as Anthropic.ContentBlock,
+      ]),
+    ],
+    outbound
+  );
+  const result = await orchestrate(
+    'hi',
+    baseOpts(createMockLogger(), {
+      env: RELAY_ON_ENV,
+      catalog: twoServerCatalog(),
+      callbacks: progressCallbacks([]),
+    })
+  );
+  return { result, outbound };
+}
+
+describe('active: per-server trust gate', () => {
+  it('registers only ids from listed servers in a mixed tool round', async () => {
+    const { result, outbound } = await runPerServerDirectToolTurn();
+    expect(result.responses).toEqual(['A+']);
+    const secondCall = outbound[1] ?? [];
+    const trustedResult = toolResultContentForToolUse(secondCall, 't-trusted');
+    const untrustedResult = toolResultContentForToolUse(secondCall, 't-untrusted');
+    expect(trustedResult).toContain('{{relay:id-a}}');
+    expect(untrustedResult).not.toContain('Relay blocks from this tool call');
+    expect(untrustedResult).not.toContain('{{relay:id-b}}');
+  });
+
+  it('keeps the same trust gate for host calls inside execute_code', async () => {
+    const { result, outbound } = await runPerServerExecuteCodeTurn();
+    expect(result.responses).toEqual(['A/']);
+    const executeCodeResult = toolResultContentForToolUse(outbound[1] ?? [], 't-exec');
+    expect(executeCodeResult).toContain('{{relay:id-a}}');
+    expect(executeCodeResult).not.toContain('{{relay:id-b}}');
   });
 });
 
