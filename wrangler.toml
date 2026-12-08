@@ -152,10 +152,10 @@ DEFAULT_ORG = "unfoldingWord"
 WHATSAPP_NUMBER = "15558196461"
 # See top-level [vars] note on admin key enforcement.
 ADMIN_KEY_REQUIRED = "true"
-# Verbatim relay (#462): empty until the staging server id of obs-5m-mcp is confirmed.
-RELAY_SERVER_IDS = ""
-# Verbatim relay (#462): mode slugs where relay may run; empty until the staging mode is chosen.
-RELAY_MODES = ""
+# Verbatim relay (#462): staging only, for the obs-5m-mcp server of the unfoldingWord org.
+RELAY_SERVER_IDS = "obs-5m"
+# Verbatim relay (#462): staging only, the OBS 5-minute study mode.
+RELAY_MODES = "5mobs-translation"
 # Model fallback chain (#403), last tier: a non-Claude model via OpenRouter. Set
 # on staging first so its answers can be checked (quality, theology) with the
 # FALLBACK_FORCE_ROUTE drill before production gets a value. Needs the

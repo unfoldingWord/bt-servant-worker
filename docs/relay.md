@@ -130,3 +130,6 @@ while explaining the syntax.
 Set `RELAY_SERVER_IDS` and `RELAY_MODES` in an environment before a mode prompt
 there asks the model to emit relay tokens. Where relay is off, tokens are not
 expanded and users will see literal `{{relay:…}}` text.
+
+Staging has `RELAY_SERVER_IDS = "obs-5m"` and `RELAY_MODES = "5mobs-translation"`
+since v2.65.1; production `[vars]` still leaves both empty.
