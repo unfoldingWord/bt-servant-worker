@@ -19,6 +19,7 @@
  */
 
 import {
+  findModeBySlug,
   MAX_MODE_DOCUMENT_LENGTH,
   OrgModes,
   PROMPT_OVERRIDE_SLOTS,
@@ -176,7 +177,7 @@ export function validateModeDocument(value: unknown): string | null {
  * "active." `modeOverrides` is the mode's overrides when applicable, otherwise
  * empty. `reason` distinguishes missing vs unpublished for log correlation.
  *
- * Admin-origin requests (identified server-side via `isAdminClient(client_id)`)
+ * Admin-origin requests (the worker-set `_is_admin`: `isAdminClient(client_id)` plus an admin-capable key; never a partner API key)
  * pass `options.includeUnpublished = true` so authors can test drafts from the
  * portal's test chat pane. For those requests a matched draft returns
  * `reason: 'ok'` — end-user requests keep the default filter.
@@ -186,28 +187,74 @@ export function validateModeDocument(value: unknown): string | null {
  * slot-map shape or the new markdown-document shape. `getEffectiveOverrides`
  * absorbs that difference so callers always see slots.
  */
+/**
+ * Reason a matched mode may not be applied for this caller/context, or null
+ * when it is usable. `includeUnpublished` doubles as the admin/preview signal:
+ * admins bypass both the publish gate and the group gate (so the portal test
+ * chat can preview group-only drafts).
+ */
+function modeAccessBlockReason(
+  mode: PromptMode,
+  options?: { includeUnpublished?: boolean; isGroupChat?: boolean }
+): 'unpublished' | 'requires-group' | null {
+  const isAdmin = options?.includeUnpublished === true;
+  if (mode.published !== true && !isAdmin) return 'unpublished';
+  if (mode.requires_group === true && options?.isGroupChat !== true && !isAdmin) {
+    return 'requires-group';
+  }
+  return null;
+}
+
 export function resolveEffectiveMode(
   orgModes: OrgModes,
   requestedModeName: string | undefined,
-  options?: { includeUnpublished?: boolean }
+  options?: { includeUnpublished?: boolean; isGroupChat?: boolean }
 ): {
+  /** Canonical mode name when resolved — NOT the requested slug, which may be an alias. */
   effectiveModeName: string | undefined;
   modeOverrides: PromptOverrides;
-  reason: 'ok' | 'none-requested' | 'missing' | 'unpublished';
+  reason: 'ok' | 'none-requested' | 'missing' | 'unpublished' | 'requires-group';
+  /**
+   * True when the request resolved through an alias rather than the canonical
+   * name (issue #284) — i.e. the subscriber's persisted slug is an old one
+   * that now points at a renamed/retired mode. Callers log this (`alias_resolved`)
+   * so cutovers are visible in CF logs. Only meaningful when `reason === 'ok'`.
+   */
+  resolvedViaAlias: boolean;
 } {
   if (!requestedModeName) {
-    return { effectiveModeName: undefined, modeOverrides: {}, reason: 'none-requested' };
+    return {
+      effectiveModeName: undefined,
+      modeOverrides: {},
+      reason: 'none-requested',
+      resolvedViaAlias: false,
+    };
   }
-  const mode = orgModes.modes.find((m) => m.name === requestedModeName);
+  // findModeBySlug matches canonical name OR any alias, so a renamed mode keeps
+  // answering to the old slug instead of stranding the subscriber.
+  const mode = findModeBySlug(orgModes.modes, requestedModeName);
   if (!mode) {
-    return { effectiveModeName: undefined, modeOverrides: {}, reason: 'missing' };
+    return {
+      effectiveModeName: undefined,
+      modeOverrides: {},
+      reason: 'missing',
+      resolvedViaAlias: false,
+    };
   }
-  if (mode.published !== true && options?.includeUnpublished !== true) {
-    return { effectiveModeName: undefined, modeOverrides: {}, reason: 'unpublished' };
+  const blockReason = modeAccessBlockReason(mode, options);
+  if (blockReason) {
+    return {
+      effectiveModeName: undefined,
+      modeOverrides: {},
+      reason: blockReason,
+      resolvedViaAlias: false,
+    };
   }
   return {
-    effectiveModeName: requestedModeName,
+    // Canonical name, so downstream telemetry/persistence never see the alias.
+    effectiveModeName: mode.name,
     modeOverrides: getEffectiveOverrides(mode),
     reason: 'ok',
+    resolvedViaAlias: mode.name !== requestedModeName,
   };
 }

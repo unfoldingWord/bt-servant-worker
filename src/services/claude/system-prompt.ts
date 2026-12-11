@@ -2,8 +2,10 @@
  * System prompt builder for Claude orchestration
  */
 
-import { ChatHistoryEntry } from '../../types/engine.js';
+import { ChatCaller, ChatHistoryEntry } from '../../types/engine.js';
+import { isPartnerCaller } from '../../utils/chat-validation.js';
 import { PromptSlot } from '../../types/prompt-overrides.js';
+import { toSingleLine } from '../../types/single-line.js';
 import { UnmatchedTrigger } from '../classifier/index.js';
 import { generateToolCatalog, ToolCatalog } from '../mcp/index.js';
 
@@ -22,13 +24,47 @@ export interface GroupChatContext {
   currentSpeaker?: string;
 }
 
+/**
+ * Description of a turn whose message consisted ONLY of routing triggers
+ * (e.g. `@hindi`, `#dbs-coach`) with no other content.
+ *
+ * The selections have already been applied and persisted by the time this is
+ * built — it exists so the orchestrator knows there is no question to answer
+ * and should reply with a short confirmation instead of improvising against a
+ * bare token. See `pushTriggerOnlyMessageSection`.
+ */
+export interface TriggerOnlyContext {
+  /** Display label of the language applied this turn, if any. */
+  language?: string | undefined;
+  /** Display label of the mode applied this turn, if any. */
+  mode?: string | undefined;
+  /** Whether the turn cleared a previously-selected language. */
+  clearedLanguage?: boolean | undefined;
+  /** Whether the turn cleared a previously-active mode. */
+  clearedMode?: boolean | undefined;
+}
+
 interface SystemPromptOptions {
   memoryTOC?: string | undefined;
+  /**
+   * Whether persistent memory is available this turn. Default true. `false`
+   * (#392 `suppress_memory`) drops the `memory_instructions` slot and the TOC.
+   */
+  memoryEnabled?: boolean | undefined;
   clientId?: string | undefined;
   groupContext?: GroupChatContext | undefined;
   isVoiceMessage?: boolean | undefined;
+  /**
+   * Who authenticated the request (`_caller`, the single source of truth;
+   * absent = internal). For a partner API key (admin-portal#354) the Client
+   * Platform section says only "a partner app"; the server-set client_id is
+   * never interpolated.
+   */
+  caller?: ChatCaller | undefined;
   /** Per-turn language document to inject into the system prompt */
   languageDocument?: string | undefined;
+  /** Set when the user's whole message was routing triggers. */
+  triggerOnly?: TriggerOnlyContext | undefined;
   /** Triggers from the user's leading `#<mode>` / `@<language>` tokens that
    *  could not be resolved. When non-empty, the orchestrator is instructed to
    *  compose a contextual "did you mean…" reply. */
@@ -46,9 +82,37 @@ interface SystemPromptOptions {
 /** Max length for speaker names (prevents prompt bloat). */
 const MAX_SPEAKER_LENGTH = 64;
 
-/** Sanitize a speaker name: strip brackets, trim, and limit length. */
-export function sanitizeSpeaker(name: string): string {
-  return name.replace(/[[\]]/g, '').trim().slice(0, MAX_SPEAKER_LENGTH) || 'Unknown';
+/**
+ * Sanitize a speaker name for the prompt, for EVERY caller (Telegram and
+ * WhatsApp group names as much as partner apps): square brackets removed (the
+ * history prefix is `[name]:`), controls and line breaks of every kind
+ * (C0, C1, U+2028/U+2029) and whitespace runs flattened to one space, trimmed,
+ * and capped at 64 code points. A name can therefore never start a new prompt
+ * line or a heading. Empty → "Unknown". Not a string (a number, an object —
+ * anything a client sent) → undefined: there is no name to render, and the
+ * caller renders none. This is the ONE type check for speakers; partner keys
+ * additionally get a 400 for a non-string speaker at the boundary.
+ */
+export function sanitizeSpeaker(name: unknown): string | undefined {
+  if (typeof name !== 'string') return undefined;
+  return toSingleLine(name, MAX_SPEAKER_LENGTH, '[]') || 'Unknown';
+}
+
+/**
+ * A partner's speaker as the UserDO stores and logs it: the same flattening
+ * as sanitizeSpeaker (so at most 64 code points), but nothing to show (blank,
+ * or not a string) → undefined, so no name is stored at all. Internal
+ * callers' speaker is stored as sent (the prompt sanitizes it either way).
+ */
+export function normalizeSpeaker(name: unknown): string | undefined {
+  if (typeof name !== 'string') return undefined;
+  return toSingleLine(name, MAX_SPEAKER_LENGTH, '[]') || undefined;
+}
+
+/** `[Name]: ` for a message from a group speaker, or '' when there is none to show. */
+export function speakerPrefix(speaker: unknown): string {
+  const name = speaker ? sanitizeSpeaker(speaker) : undefined;
+  return name === undefined ? '' : `[${name}]: `;
 }
 
 /**
@@ -149,11 +213,42 @@ const MEDIA_FORMATTING_RULES =
   '- NEVER construct a URL by pattern-matching from another field (e.g., do not derive a video URL from a photo URL by swapping path segments like `photos/…` → `videos/…`).\n' +
   '- Copy URLs verbatim from tool output.';
 
+// Non-overridable grounding rule (portal #342). The model only ever sees a
+// catalog of tools, never of versions, so without this it lists Bible versions
+// from training-data recall and offers substitutes no server holds. Kept
+// server-agnostic on purpose: which servers and versions exist is the pool's
+// business, not this string's. Injected in voice mode too — a spoken answer
+// can name an unavailable version just as easily as a written one.
+//
+// The cross-server check is deliberately conditioned on the user naming a
+// version. The unconditioned wording that shipped in #446 ("If one server does
+// not have a requested version, check the other scripture servers") was read by
+// the model as "fetch every passage from both servers": on prod, 2026-11-03,
+// the share of ordinary turns fetching the same passage from two servers went
+// from 12% to 25% at the deploy and median turn time roughly doubled. The
+// explicit one-server default below closes that reading without weakening the
+// never-invent guarantee that admin-portal#342 needed.
+const RESOURCE_AVAILABILITY_RULES =
+  '## Never invent resource availability\n\n' +
+  'Only name a Bible version or other resource as available if a tool returned it during this turn. ' +
+  'Knowing that a version exists is not evidence that you have it.\n' +
+  '- When the user asks which versions are available, call the version-listing tool of each scripture server in the tool catalog and answer from those results.\n' +
+  '- When the user asks for a passage in a named version and the server you tried does not have that version, check the other scripture servers before telling the user it is unavailable.\n' +
+  '- For an ordinary passage request with no version named, fetch it from one server. Do not fetch the same passage from a second server to compare or confirm; the first result is the answer.\n' +
+  '- NEVER offer a substitute version that no tool returned. If you could not check, say so instead of guessing.';
+
 /** Build the client platform + client_instructions section. */
-function buildClientSection(clientId: string | undefined, clientInstructions: string): string {
+function buildClientSection(
+  clientId: string | undefined,
+  clientInstructions: string,
+  partnerCaller: boolean
+): string {
   const parts: string[] = [];
   if (clientId) {
-    parts.push(`## Client Platform\nThe user is communicating via: ${clientId}`);
+    // Partner requests: the model is told only that it is a partner app,
+    // decided from `_caller` (never from a client_id prefix).
+    const platform = partnerCaller ? 'a partner app' : clientId;
+    parts.push(`## Client Platform\nThe user is communicating via: ${platform}`);
   }
   parts.push(clientInstructions);
   return parts.join('\n\n');
@@ -166,8 +261,10 @@ function buildGroupSection(groupContext: GroupChatContext | undefined): string |
     '## Group Chat Context',
     'You are in a group conversation. Messages come from different participants.',
   ];
-  if (groupContext.currentSpeaker) {
-    const safe = sanitizeSpeaker(groupContext.currentSpeaker);
+  const safe = groupContext.currentSpeaker
+    ? sanitizeSpeaker(groupContext.currentSpeaker)
+    : undefined;
+  if (safe !== undefined) {
     lines.push(`The current speaker is: ${safe}.`);
     lines.push('Address the current speaker by name when responding.');
   }
@@ -197,7 +294,13 @@ function buildConditionalSections(
   return sections;
 }
 
-/** Inject the per-turn language guidance section if a language document is active. */
+/**
+ * Inject the per-turn language guidance section if a language document is active.
+ *
+ * The document is org-authored content and is passed through verbatim. What it
+ * does or does not instruct — including whether to reply in that language — is
+ * the org's call to write into the document, not this builder's to inject.
+ */
 function pushLanguageSection(sections: string[], languageDocument: string | undefined): void {
   if (languageDocument) {
     sections.push(`## Language Guidance\n\n${languageDocument}`);
@@ -271,6 +374,7 @@ function pushUnmatchedTriggersSection(
  *   [language guidance] →
  *   [memory_instructions + TOC] → [audio guidance] → [voice guidance] →
  *   [user preferences] → [conversation context] → [first interaction] →
+ *   [resource availability rules (non-overridable)] →
  *   [media formatting rules (non-overridable, text mode only)] → [closing]
  */
 /** Push memory, audio, ptxprint, and voice sections in their declared order. */
@@ -278,11 +382,16 @@ function pushMiddleSections(
   sections: string[],
   resolvedPromptValues: Required<Record<PromptSlot, string>>,
   catalog: ToolCatalog,
-  memoryTOC: string | undefined,
-  isVoiceMessage: boolean | undefined
+  opts: Pick<SystemPromptOptions, 'memoryTOC' | 'isVoiceMessage' | 'memoryEnabled'>
 ): void {
-  sections.push(resolvedPromptValues.memory_instructions);
-  if (memoryTOC) sections.push(memoryTOC);
+  const { memoryTOC, isVoiceMessage } = opts;
+  // #392: with memory suppressed, the model is told nothing about memory —
+  // no instructions slot, no TOC — because the memory tools are not
+  // registered for the turn either (see buildAllTools).
+  if (opts.memoryEnabled !== false) {
+    sections.push(resolvedPromptValues.memory_instructions);
+    if (memoryTOC) sections.push(memoryTOC);
+  }
   sections.push(AUDIO_GUIDANCE);
   if (catalog.tools.some((t) => t.serverId === 'ptxprint-mcp')) {
     sections.push(PTXPRINT_FLOW_GUIDANCE);
@@ -290,21 +399,106 @@ function pushMiddleSections(
   if (isVoiceMessage) sections.push(VOICE_RESPONSE_GUIDANCE);
 }
 
-export function buildSystemPrompt(
+/**
+ * Inject the trigger-only directive when the user's entire message was routing
+ * tokens (`@hindi`, `#dbs-coach`, `@clear`).
+ *
+ * Without this the model would see a bare `@hindi` as the user turn — the raw
+ * token is preserved as the turn precisely because an empty one is rejected by
+ * the API (#360) — and would have to guess what it means. The section tells it
+ * the switch already happened and that the only appropriate reply is a short
+ * confirmation.
+ */
+function pushTriggerOnlyMessageSection(
+  sections: string[],
+  triggerOnly: TriggerOnlyContext | undefined
+): void {
+  if (!triggerOnly) return;
+
+  const applied: string[] = [];
+  if (triggerOnly.mode) applied.push(`- Mode is now: **${triggerOnly.mode}**`);
+  if (triggerOnly.clearedMode) applied.push('- Mode was cleared, back to the default assistant');
+  // "Selected language", not "response language": the selection loads that
+  // language's guidance document and nothing more. Claiming it changes the
+  // reply language would promise behavior this system does not implement.
+  if (triggerOnly.language) applied.push(`- Selected language is now: **${triggerOnly.language}**`);
+  if (triggerOnly.clearedLanguage) {
+    applied.push('- Language selection was cleared, back to the default');
+  }
+
+  sections.push(
+    [
+      '## Trigger-Only Message',
+      '',
+      "The user's message consisted ONLY of routing tokens — no question, no request. The " +
+        'tokens have ALREADY been applied and saved; nothing further is required of you to ' +
+        'make them take effect. What changed:',
+      '',
+      ...applied,
+      '',
+      '**Reply with a single short sentence confirming the change, and nothing else.** Do not ' +
+        'call any tools, do not look anything up, do not answer the previous turn again, and ' +
+        'do not ask what they would like to do next — they will tell you.',
+    ].join('\n')
+  );
+}
+
+/**
+ * The system prompt, split into a cacheable prefix and a per-request remainder
+ * (issue #333).
+ *
+ * Prompt caching is a prefix match: the API caches everything from the start of
+ * the request up to a `cache_control` breakpoint, and a single differing byte
+ * before that point invalidates the whole entry. So the prompt has to be cut
+ * into "identical for everyone in this org+mode" and "differs per request".
+ *
+ * `stable` is that shared prefix — the org's configured prompt slots plus the
+ * MCP tool catalog. It is the same bytes for every user, every client and every
+ * conversation in an (org, mode), which is what makes the cache entry worth
+ * writing. `volatile` is everything downstream of it.
+ *
+ * NOTHING IS REORDERED. The cut lands on a seam that already existed in the
+ * assembly order below, and `stable + volatile` reproduces `buildSystemPrompt()`
+ * byte for byte — see `tests/unit/prompt-caching.test.ts`. The savings come
+ * from marking the prefix cacheable, not from rewriting the prompt.
+ *
+ * The `'\n\n'` section separator is carried as the LEADING characters of
+ * `volatile` rather than re-joined by the caller. Putting it in the join would
+ * let a lost separator pass an equality test that re-adds it.
+ */
+export interface SystemPromptBlocks {
+  /** org/mode-scoped prefix; carries the cache breakpoint. */
+  stable: string;
+  /** Per-request remainder, separator-prefixed. Empty string when there is none. */
+  volatile: string;
+}
+
+export function buildSystemPromptBlocks(
   catalog: ToolCatalog,
   preferences: OrchestrationPreferences,
   history: ChatHistoryEntry[],
   resolvedPromptValues: Required<Record<PromptSlot, string>>,
   options?: SystemPromptOptions
-): string {
-  const { memoryTOC, clientId, groupContext, isVoiceMessage } = options ?? {};
-  const sections: string[] = [
+): SystemPromptBlocks {
+  const { memoryTOC, memoryEnabled, clientId, groupContext, isVoiceMessage, caller } =
+    options ?? {};
+
+  // ── Cacheable: derived only from org/mode config and the MCP catalog ──
+  const stableSections: string[] = [
     resolvedPromptValues.identity,
     resolvedPromptValues.methodology,
     resolvedPromptValues.tool_guidance,
     generateToolCatalog(catalog),
     resolvedPromptValues.instructions,
-    buildClientSection(clientId, resolvedPromptValues.client_instructions),
+  ];
+
+  // ── Per-request: anything that can differ between two users or two turns ──
+  // `buildClientSection` leads because it interpolates `clientId`. That drags
+  // the otherwise-stable `client_instructions` slot across the line with it;
+  // recovering those tokens needs actual prompt reordering and is deliberately
+  // out of scope here (see docs/plans/prompt-caching.md).
+  const sections: string[] = [
+    buildClientSection(clientId, resolvedPromptValues.client_instructions, isPartnerCaller(caller)),
   ];
 
   const groupSection = buildGroupSection(groupContext);
@@ -314,15 +508,41 @@ export function buildSystemPrompt(
   pushAddressedStatusSection(sections, options?.addressedToBot);
   pushInboundVoiceSection(sections, options?.inboundVoiceKey);
   pushUnmatchedTriggersSection(sections, options?.unmatchedTriggers);
+  pushTriggerOnlyMessageSection(sections, options?.triggerOnly);
 
-  pushMiddleSections(sections, resolvedPromptValues, catalog, memoryTOC, isVoiceMessage);
+  pushMiddleSections(sections, resolvedPromptValues, catalog, {
+    memoryTOC,
+    isVoiceMessage,
+    memoryEnabled,
+  });
   sections.push(...buildConditionalSections(preferences, history));
+  sections.push(RESOURCE_AVAILABILITY_RULES);
   if (!isVoiceMessage) {
     sections.push(MEDIA_FORMATTING_RULES);
   }
   sections.push(resolvedPromptValues.closing);
 
-  return sections.join('\n\n');
+  return {
+    stable: stableSections.join('\n\n'),
+    volatile: sections.length > 0 ? `\n\n${sections.join('\n\n')}` : '',
+  };
+}
+
+export function buildSystemPrompt(
+  catalog: ToolCatalog,
+  preferences: OrchestrationPreferences,
+  history: ChatHistoryEntry[],
+  resolvedPromptValues: Required<Record<PromptSlot, string>>,
+  options?: SystemPromptOptions
+): string {
+  const blocks = buildSystemPromptBlocks(
+    catalog,
+    preferences,
+    history,
+    resolvedPromptValues,
+    options
+  );
+  return blocks.stable + blocks.volatile;
 }
 
 /**
@@ -375,9 +595,7 @@ export function historyToMessages(
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
 
   for (const entry of truncated) {
-    const userContent = entry.speaker
-      ? `[${sanitizeSpeaker(entry.speaker)}]: ${entry.user_message}`
-      : entry.user_message;
+    const userContent = `${speakerPrefix(entry.speaker)}${entry.user_message}`;
     messages.push({ role: 'user', content: userContent });
     messages.push({ role: 'assistant', content: entry.assistant_response });
   }

@@ -25,9 +25,11 @@
  */
 
 import { MCPError, MCPResponseTooLargeError } from '../../utils/errors.js';
-import { redactArgsForError, RequestLogger, summarizeArgs } from '../../utils/logger.js';
+import { releaseBody } from '../../utils/http.js';
+import { redactArgsForError, RequestLogger, sanitizeArgsForLog } from '../../utils/logger.js';
 import { recordFailure, recordSuccess } from './health.js';
 import { callMCPToolViaSdk, discoverServerToolsViaSdk } from './streamable-http-client.js';
+import { countMetric } from '../telemetry/index.js';
 import {
   CallMCPToolOptions,
   DEFAULT_MAX_RESPONSE_SIZE_BYTES,
@@ -99,6 +101,10 @@ function checkContentLengthHeader(response: Response, maxSize: number, serverId:
   if (contentLength) {
     const size = parseInt(contentLength, 10);
     if (!isNaN(size) && size > maxSize) {
+      countMetric('mcp_response_size_exceeded_total', {
+        server: serverId,
+        reason: 'content_length',
+      });
       throw new MCPResponseTooLargeError(size, maxSize, serverId);
     }
   }
@@ -107,7 +113,8 @@ function checkContentLengthHeader(response: Response, maxSize: number, serverId:
 async function readResponseWithSizeLimit(
   response: Response,
   maxSize: number,
-  serverId: string
+  serverId: string,
+  logger: RequestLogger
 ): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) {
@@ -123,7 +130,17 @@ async function readResponseWithSizeLimit(
 
     totalSize += value.length;
     if (totalSize > maxSize) {
-      reader.cancel();
+      reader.cancel().catch((error: unknown) => {
+        logger.warn('mcp_body_release_failed', {
+          server_id: serverId,
+          reason: 'streamed_body',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      countMetric('mcp_response_size_exceeded_total', {
+        server: serverId,
+        reason: 'streamed_body',
+      });
       throw new MCPResponseTooLargeError(totalSize, maxSize, serverId);
     }
     chunks.push(value);
@@ -144,11 +161,49 @@ function parseJsonRpcResponse<T>(data: unknown, serverId: string): T {
 }
 
 /**
+ * Check a JSON-RPC response and read its body within the size limit.
+ *
+ * An error status or an oversized Content-Length throws before the body is read.
+ * An unread body holds the connection open (see releaseBody), so it is released
+ * before either throw.
+ */
+async function readJsonRpcResponseBody(
+  response: Response,
+  server: MCPServerConfig,
+  method: string,
+  maxResponseSizeBytes: number,
+  logger: RequestLogger
+): Promise<string> {
+  const releaseUnread = (): void =>
+    releaseBody(response, (error) =>
+      logger.warn('mcp_body_release_failed', {
+        server_id: server.id,
+        method,
+        status: response.status,
+        error: error.message,
+      })
+    );
+  if (!response.ok) {
+    releaseUnread();
+    throw new MCPError(`MCP server returned ${response.status}: ${response.statusText}`, server.id);
+  }
+
+  try {
+    checkContentLengthHeader(response, maxResponseSizeBytes, server.id);
+  } catch (error) {
+    releaseUnread();
+    throw error;
+  }
+  return readResponseWithSizeLimit(response, maxResponseSizeBytes, server.id, logger);
+}
+
+/**
  * Send a JSON-RPC 2.0 request to an MCP server
  */
 async function sendJsonRpcRequest<T>(
   server: MCPServerConfig,
   method: string,
+  logger: RequestLogger,
   params: Record<string, unknown> = {},
   options: SendOptions = {}
 ): Promise<T> {
@@ -174,15 +229,13 @@ async function sendJsonRpcRequest<T>(
       signal: controller.signal,
     });
 
-    if (!response.ok) {
-      throw new MCPError(
-        `MCP server returned ${response.status}: ${response.statusText}`,
-        server.id
-      );
-    }
-
-    checkContentLengthHeader(response, maxResponseSizeBytes, server.id);
-    const text = await readResponseWithSizeLimit(response, maxResponseSizeBytes, server.id);
+    const text = await readJsonRpcResponseBody(
+      response,
+      server,
+      method,
+      maxResponseSizeBytes,
+      logger
+    );
     const data = JSON.parse(text) as unknown;
     return parseJsonRpcResponse<T>(data, server.id);
   } finally {
@@ -221,7 +274,7 @@ export async function discoverServerTools(
   });
 
   try {
-    const result = await sendJsonRpcRequest<ToolsListResult>(server, 'tools/list');
+    const result = await sendJsonRpcRequest<ToolsListResult>(server, 'tools/list', logger);
     const rawTools = result.tools ?? [];
     const tools = filterTools(rawTools, server.allowedTools);
 
@@ -271,8 +324,12 @@ export async function discoverAllTools(
 }
 
 function extractTextContent(content: Array<{ type: string; text?: string }>): string {
-  const textContent = content.find((c) => c.type === 'text' && c.text);
-  return textContent?.text ?? JSON.stringify(content);
+  // Servers may split a result across blocks (e.g. translation-helps v2 sends
+  // a summary block followed by the full payload) — keep every text block.
+  const texts = content
+    .filter((c) => c.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text as string);
+  return texts.length > 0 ? texts.join('\n\n') : JSON.stringify(content);
 }
 
 // CallMCPToolOptions and MCPToolCallResult moved to ./types.ts to break a
@@ -332,7 +389,7 @@ async function callMCPToolViaJsonRpc(
     server_id: server.id,
     transport: 'json-rpc',
     tool_name: toolName,
-    args: summarizeArgs(args),
+    args: sanitizeArgsForLog(args),
   });
 
   try {
@@ -340,6 +397,7 @@ async function callMCPToolViaJsonRpc(
     const result = await sendJsonRpcRequest<ToolCallResult>(
       server,
       'tools/call',
+      logger,
       { name: toolName, arguments: args },
       sendOptions
     );
@@ -348,7 +406,7 @@ async function callMCPToolViaJsonRpc(
     const extractedResult = extractToolResult(result);
     logToolCallSuccess(
       logger,
-      { serverId: server.id, toolName, args: summarizeArgs(args), responseTimeMs },
+      { serverId: server.id, toolName, args: sanitizeArgsForLog(args), responseTimeMs },
       metadata,
       extractedResult
     );

@@ -46,11 +46,27 @@ export const MAX_MODES_PER_ORG = 20;
 /** Maximum length for a mode name (slug) */
 export const MAX_MODE_NAME_LENGTH = 64;
 
+/**
+ * Maximum number of aliases a single mode may carry. Aliases accumulate one
+ * per rename/retire, so this bounds pathological growth from repeated renames.
+ * Comfortably above any realistic number of renames for one mode.
+ */
+export const MAX_MODE_ALIASES = 20;
+
 /** Maximum length for a mode label */
 export const MAX_MODE_LABEL_LENGTH = 100;
 
 /** Maximum length for a mode description */
 export const MAX_MODE_DESCRIPTION_LENGTH = 500;
+
+/**
+ * Maximum length for a mode's authored first-contact welcome message (#311).
+ * Larger than a description because this is end-user-facing copy shown on the
+ * first scan of the mode's QR, not admin metadata — but kept well under
+ * WhatsApp's 1600-char single-message limit so the copy plus the deterministic
+ * `wa.me` share line the worker appends still fit inside one message.
+ */
+export const MAX_MODE_WELCOME_MESSAGE_LENGTH = 1000;
 
 /**
  * Maximum length for a mode markdown document (Phase 1 of #200).
@@ -79,16 +95,45 @@ export const MODE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 export interface PromptMode {
   /** Unique slug identifier within the org (e.g., "mast-methodology") */
   name: string;
+  /**
+   * Old slugs that also resolve to this mode (issue #284). When a mode is
+   * renamed/reslugged, its previous slug is kept here so subscribers whose
+   * persisted `selected_mode` still holds the old slug are rerouted at lookup
+   * time instead of being stranded on the org default.
+   *
+   * Resolve-time only: aliases are honored by `findModeBySlug` but are NEVER
+   * surfaced as selectable options (list_modes / switch_mode / the `#`-trigger
+   * show only the canonical `name`/`label`). Each alias must be unique across
+   * every name and alias within the org (see `checkModeSlugUniqueness`).
+   */
+  aliases?: string[];
   /** Human-readable display name (e.g., "MAST Methodology") */
   label?: string;
   /** Description of what this mode does */
   description?: string;
+  /**
+   * One-time, per-user-per-mode welcome copy shown the first time a user
+   * reaches this mode via its `#`-trigger / WhatsApp QR deep link (#311).
+   * Authored and opt-in: absent/empty ⇒ no welcome is emitted. The worker
+   * appends a deterministic `wa.me` share line to this text at emit time, so
+   * the authored copy itself should NOT include the link.
+   */
+  welcome_message?: string;
   /**
    * Whether this mode is visible to end users via list_modes/switch_mode.
    * `true` => user-visible. Anything else (`false`, `undefined`, missing) => draft.
    * Admin endpoints always return all modes regardless of this flag.
    */
   published?: boolean;
+  /**
+   * Whether this mode requires a group chat (Telegram group/supergroup) to
+   * function. Group-only modes depend on multi-speaker attribution, ambient
+   * voice capture, and leader gating that do not exist in 1:1 chats. When
+   * `true`, the mode is hidden from list_modes / the `#`-trigger and is not
+   * applied at chat time for non-group, non-admin requests. Absent/`false`
+   * => available everywhere (unchanged behavior).
+   */
+  requires_group?: boolean;
   /** Legacy slot-map storage shape. Present iff this mode has not been migrated. */
   overrides?: PromptOverrides;
   /** Markdown storage shape (H2 per slot). Present iff this mode has been migrated. */
@@ -105,11 +150,27 @@ export interface OrgModes {
 }
 
 /**
+ * Chat-side view of a mode (admin-portal#336). The worker merges the request
+ * org's own modes (bare names, exactly as stored) with every other org's
+ * PUBLISHED modes, whose `name` and `aliases` are qualified as
+ * `<orgslug>/<slug>`; those foreign entries also carry the publishing org's
+ * raw name in `org` for display (list_modes). `org` is deliberately NOT on
+ * `PromptMode`: the admin PUT path spreads unknown fields into KV, and this
+ * field must never be persisted.
+ */
+export type ChatMode = PromptMode & { org?: string };
+
+/** The `_org_modes` payload the worker injects into a chat request. */
+export interface ChatOrgModes {
+  modes: ChatMode[];
+}
+
+/**
  * Mode context passed to the orchestrator for list_modes / switch_mode tools.
  */
 export interface ModeContext {
-  /** All modes available for this org */
-  availableModes: PromptMode[];
+  /** All modes available to this user: home org (bare) + foreign published (qualified) */
+  availableModes: ChatMode[];
   /** Currently active mode name (if any) */
   activeModeName: string | undefined;
   /** Callback to persist the user's mode selection */
@@ -241,6 +302,102 @@ export function validateModeName(name: unknown): string | null {
   return null;
 }
 
+/**
+ * Validate a user's mode SELECTION as accepted by the admin `PUT /mode`
+ * endpoint (admin-portal#336): either a bare mode slug (the request org's own
+ * mode) or `<orgslug>/<modeslug>` (another org's published mode, as the chat
+ * path names it). Both halves must satisfy `MODE_NAME_PATTERN`. Admin mode
+ * CRUD routes keep using `validateModeName`, so `/` can never be STORED as a
+ * mode name — the qualified form exists only in a user's `selected_mode`.
+ *
+ * Returns an error message if invalid, null if valid.
+ */
+export function validateModeSelection(value: unknown): string | null {
+  if (typeof value !== 'string') return 'Mode must be a string';
+  const parts = value.split('/');
+  if (parts.length === 1) return validateModeName(value);
+  const [orgSlug, modeSlug, ...rest] = parts;
+  if (rest.length > 0 || !orgSlug || !modeSlug || !MODE_NAME_PATTERN.test(orgSlug)) {
+    return 'Mode must be a mode slug or "<org-slug>/<mode-slug>" (lowercase alphanumeric with hyphens)';
+  }
+  return validateModeName(modeSlug);
+}
+
+/**
+ * Validate a mode's `aliases` field (format only — cross-mode uniqueness is
+ * enforced separately by `checkModeSlugUniqueness`, which needs the full org
+ * mode list). `undefined` / missing is accepted (no aliases).
+ *
+ * Returns an error message if invalid, null if valid.
+ */
+export function validateModeAliases(aliases: unknown): string | null {
+  if (aliases === undefined) return null;
+  if (!Array.isArray(aliases)) return 'Mode aliases must be an array of strings';
+  if (aliases.length > MAX_MODE_ALIASES) {
+    return `Mode cannot have more than ${MAX_MODE_ALIASES} aliases`;
+  }
+  const seen = new Set<string>();
+  for (const alias of aliases) {
+    const nameError = validateModeName(alias);
+    if (nameError) return `Invalid alias: ${nameError}`;
+    if (seen.has(alias as string)) {
+      return `Duplicate alias "${alias as string}"`;
+    }
+    seen.add(alias as string);
+  }
+  return null;
+}
+
+/**
+ * Find the mode that owns `slug`, matching either its canonical `name` or any
+ * of its `aliases` (issue #284). Single source of truth for slug → mode
+ * resolution: every lookup site (chat-time resolver, switch_mode, the
+ * `#`-trigger classifier's exact tier, admin get-by-slug) routes through this
+ * so a renamed mode keeps answering to its old slug.
+ *
+ * Returns the matched mode (whose `.name` is the canonical slug) or undefined.
+ */
+export function findModeBySlug(modes: PromptMode[], slug: string): PromptMode | undefined {
+  return modes.find((m) => m.name === slug || m.aliases?.includes(slug) === true);
+}
+
+/**
+ * Enforce the org-wide slug uniqueness invariant for issue #284: a candidate's
+ * slugs (its `name` plus every alias) may not collide with any OTHER mode's
+ * `name` or aliases within the org, and may not contain internal duplicates.
+ *
+ * `excludeNames` lists the canonical names of modes that should NOT be checked
+ * against — the candidate itself on an in-place rename, or a soon-to-be-deleted
+ * source mode on retire-and-forward.
+ *
+ * Returns an error message naming the colliding slug, or null if unique.
+ */
+export function checkModeSlugUniqueness(
+  modes: PromptMode[],
+  candidateSlugs: string[],
+  excludeNames: ReadonlyArray<string> = []
+): string | null {
+  const excluded = new Set(excludeNames);
+  const taken = new Set<string>();
+  for (const mode of modes) {
+    if (excluded.has(mode.name)) continue;
+    taken.add(mode.name);
+    for (const alias of mode.aliases ?? []) taken.add(alias);
+  }
+
+  const seen = new Set<string>();
+  for (const slug of candidateSlugs) {
+    if (seen.has(slug)) {
+      return `Slug "${slug}" is duplicated`;
+    }
+    seen.add(slug);
+    if (taken.has(slug)) {
+      return `Slug "${slug}" already belongs to another mode (as a name or alias) in this org`;
+    }
+  }
+  return null;
+}
+
 /** Narrow `unknown` to a plain object (not array, not null). */
 function asPlainObject(value: unknown): Record<string, unknown> | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
@@ -318,10 +475,54 @@ export function validatePromptMode(mode: unknown): string | null {
     ('name' in obj ? validateModeName(obj.name) : null) ??
     validateOptionalString(obj, 'label', MAX_MODE_LABEL_LENGTH) ??
     validateOptionalString(obj, 'description', MAX_MODE_DESCRIPTION_LENGTH) ??
-    validateOptionalBoolean(obj, 'published');
+    validateOptionalString(obj, 'welcome_message', MAX_MODE_WELCOME_MESSAGE_LENGTH) ??
+    validateOptionalBoolean(obj, 'published') ??
+    validateOptionalBoolean(obj, 'requires_group') ??
+    validateModeAliases(obj.aliases);
   if (scalarError) return scalarError;
 
   return validateModeContentField(obj);
+}
+
+/**
+ * Whether a mode should be visible to (and usable by) the caller in the
+ * current chat context. Single source of truth shared by list_modes /
+ * switch_mode (`buildModeContext`), the `#`-trigger classifier, and
+ * active-mode application (`resolveEffectiveMode`).
+ *
+ * - Admins (admin-origin client) see every mode regardless of context.
+ * - Otherwise the mode must be published AND, if it requires a group chat,
+ *   the current chat must be a group.
+ */
+export function isModeVisible(
+  mode: Pick<PromptMode, 'published' | 'requires_group'>,
+  opts: { isGroupChat: boolean; isAdmin: boolean }
+): boolean {
+  if (opts.isAdmin) return true;
+  if (mode.published !== true) return false;
+  return mode.requires_group !== true || opts.isGroupChat;
+}
+
+/** The slice of a mode the `#`-trigger classifier matches against. */
+export interface TriggerModeOption {
+  name: string;
+  label: string | undefined;
+  aliases: string[] | undefined;
+}
+
+/**
+ * The mode options the `#`-trigger classifier sees in one chat context: the
+ * visible modes (`isModeVisible`), reduced to name/label/aliases. The DO's
+ * trigger classification, its mode-resolution log and the admin share-code
+ * endpoint (admin-portal#345) all build the list here, so they cannot drift.
+ */
+export function chatTriggerModeOptions(
+  modes: PromptMode[],
+  ctx: { isGroupChat: boolean; isAdmin: boolean }
+): TriggerModeOption[] {
+  return modes
+    .filter((m) => isModeVisible(m, ctx))
+    .map((m) => ({ name: m.name, label: m.label, aliases: m.aliases }));
 }
 
 // ─── Mode resolution ───────────────────────────────────────────────────────────

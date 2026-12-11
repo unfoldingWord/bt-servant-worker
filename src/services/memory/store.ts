@@ -7,6 +7,7 @@
  */
 
 import { RequestLogger } from '../../utils/logger.js';
+import { withSpan, countMetric } from '../telemetry/index.js';
 import { calculateTotalSize, parseV1Sections } from './parser.js';
 import {
   MAX_MEMORY_SIZE_BYTES,
@@ -170,7 +171,25 @@ export class JsonMemoryStore implements UserMemoryStore {
     const evictedNames = this.evictToFit(data);
 
     const sizeAfter = calculateTotalSize(data.entries);
-    await this.storage.put(MEMORY_STORAGE_KEY, data);
+    try {
+      await withSpan('memory.write', { size_after_bytes: sizeAfter }, () =>
+        this.storage.put(MEMORY_STORAGE_KEY, data)
+      );
+    } catch (error) {
+      countMetric('memory_operations_total', {
+        op: 'write',
+        status: 'error',
+        error_name: error instanceof Error ? error.name : 'Error',
+      });
+      this.logger.error('memory_write_failed', error, {
+        sections_updated: updatedNames,
+        sections_deleted: deletedNames,
+        size_after_bytes: sizeAfter,
+        duration_ms: Date.now() - startTime,
+      });
+      throw error;
+    }
+    countMetric('memory_operations_total', { op: 'write', status: 'success' });
 
     this.logger.log('memory_write', {
       sections_updated: updatedNames,
@@ -271,7 +290,20 @@ export class JsonMemoryStore implements UserMemoryStore {
   async clear(): Promise<void> {
     const data = await this.getMemoryData();
     const previousSize = calculateTotalSize(data.entries);
-    await this.storage.delete(MEMORY_STORAGE_KEY);
+    try {
+      await withSpan('memory.clear', { previous_size_bytes: previousSize }, () =>
+        this.storage.delete(MEMORY_STORAGE_KEY)
+      );
+    } catch (error) {
+      countMetric('memory_operations_total', {
+        op: 'clear',
+        status: 'error',
+        error_name: error instanceof Error ? error.name : 'Error',
+      });
+      this.logger.error('memory_clear_failed', error, { previous_size_bytes: previousSize });
+      throw error;
+    }
+    countMetric('memory_operations_total', { op: 'clear', status: 'success' });
     this.logger.log('memory_cleared', { previous_size_bytes: previousSize });
   }
 
@@ -416,7 +448,19 @@ export class JsonMemoryStore implements UserMemoryStore {
    * Get memory data, auto-migrating from v1 markdown format if needed.
    */
   private async getMemoryData(): Promise<MemoryStorage> {
-    const raw = await this.storage.get<unknown>(MEMORY_STORAGE_KEY);
+    let raw: unknown;
+    try {
+      raw = await withSpan('memory.read', {}, () => this.storage.get<unknown>(MEMORY_STORAGE_KEY));
+    } catch (error) {
+      countMetric('memory_operations_total', {
+        op: 'read',
+        status: 'error',
+        error_name: error instanceof Error ? error.name : 'Error',
+      });
+      this.logger.error('memory_read_failed', error, {});
+      throw error;
+    }
+    countMetric('memory_operations_total', { op: 'read', status: 'success' });
 
     if (raw === undefined || raw === null) {
       return { entries: {} };
@@ -457,7 +501,14 @@ export class JsonMemoryStore implements UserMemoryStore {
     }
 
     const data: MemoryStorage = { entries };
-    await this.storage.put(MEMORY_STORAGE_KEY, data);
+    try {
+      await this.storage.put(MEMORY_STORAGE_KEY, data);
+    } catch (error) {
+      this.logger.error('memory_migration_write_failed', error, {
+        section_count: sections.length,
+      });
+      throw error;
+    }
 
     this.logger.log('memory_migrated_v1_to_v2', {
       section_count: sections.length,

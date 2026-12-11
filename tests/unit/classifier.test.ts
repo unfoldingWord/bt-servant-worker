@@ -478,3 +478,216 @@ describe('classifyTriggers — synchronous, no I/O', () => {
     expect(typeof (result as { then?: unknown }).then).not.toBe('function');
   });
 });
+
+// ─── Mode aliases (issue #284) ──────────────────────────────────────────────
+
+describe('classifyTriggers — mode aliases', () => {
+  const aliasedModes: AvailableOption[] = [
+    { name: 'cbbt-mentoring', label: 'CBBT Mentoring', aliases: ['fia-trainer', 'fia-coach'] },
+    { name: 'spoken', label: 'Spoken' },
+  ];
+  const aliasCtx = (): ClassifierContext => ({
+    availableModes: aliasedModes,
+    availableLanguages: languages,
+  });
+
+  it('resolves an old slug via alias to the canonical name', () => {
+    const result = classifyTriggers('#fia-trainer help me', aliasCtx());
+    expect(result.modeName).toBe('cbbt-mentoring');
+    expect(result.strippedMessage).toBe('help me');
+    expect(result.unmatchedTriggers).toEqual([]);
+  });
+
+  it('prefers a canonical name over another mode’s alias', () => {
+    const collidingModes: AvailableOption[] = [
+      { name: 'spoken', label: 'Spoken' },
+      { name: 'other', label: 'Other', aliases: ['spoken'] },
+    ];
+    const result = classifyTriggers('#spoken hi', {
+      availableModes: collidingModes,
+      availableLanguages: languages,
+    });
+    expect(result.modeName).toBe('spoken');
+  });
+
+  it('does NOT fuzzy-match an alias (exact tier only)', () => {
+    // "fia-trainerx" is within Levenshtein 1 of the alias but must not match,
+    // since aliases are honored only by the exact tier.
+    const result = classifyTriggers('#fia-trainerx hi', aliasCtx());
+    expect(result.modeName).toBeUndefined();
+    expect(result.unmatchedTriggers.map((t) => t.rawToken)).toEqual(['fia-trainerx']);
+  });
+
+  it('matches an alias case-insensitively', () => {
+    const result = classifyTriggers('#FIA-COACH hi', aliasCtx());
+    expect(result.modeName).toBe('cbbt-mentoring');
+  });
+});
+
+// ─── Token-only messages (#360) ─────────────────────────────────────────────
+
+/**
+ * A message consisting ONLY of trigger tokens strips to the empty string.
+ *
+ * This is the classifier behaving correctly — the tokens matched, so the
+ * stripping policy removes them and there is nothing left — but it is the
+ * input that produced #360: UserDO forwarded the empty string as the user
+ * turn and the Anthropic API rejected the whole request. These tests pin the
+ * contract so the caller-side fix keeps being necessary and visible.
+ */
+describe('classifyTriggers — token-only messages (#360)', () => {
+  it('strips a lone matched @language to the empty string', () => {
+    const result = classifyTriggers('@spanish', buildCtx());
+    expect(result.languageName).toBe('spanish');
+    expect(result.strippedMessage).toBe('');
+    expect(result.unmatchedTriggers).toEqual([]);
+  });
+
+  it('strips a lone matched #mode to the empty string', () => {
+    const result = classifyTriggers('#spoken', buildCtx());
+    expect(result.modeName).toBe('spoken');
+    expect(result.strippedMessage).toBe('');
+  });
+
+  it('strips a combined #mode @language to the empty string', () => {
+    const result = classifyTriggers('#spoken @spanish', buildCtx());
+    expect(result.modeName).toBe('spoken');
+    expect(result.languageName).toBe('spanish');
+    expect(result.strippedMessage).toBe('');
+  });
+
+  it('strips a lone clear-intent token to the empty string', () => {
+    const result = classifyTriggers('@clear', buildCtx());
+    expect(result.clearLanguage).toBe(true);
+    expect(result.strippedMessage).toBe('');
+  });
+
+  it('strips trailing whitespace after a lone token to the empty string', () => {
+    const result = classifyTriggers('@spanish   ', buildCtx());
+    expect(result.languageName).toBe('spanish');
+    expect(result.strippedMessage).toBe('');
+  });
+
+  it('leaves an UNMATCHED lone token in place (not empty)', () => {
+    // The preserve-unmatched-content policy means `@nosuchlang` alone is not a
+    // token-only message at all — the text survives, so the turn has content.
+    const result = classifyTriggers('@nosuchlang', buildCtx());
+    expect(result.languageName).toBeUndefined();
+    expect(result.strippedMessage).toBe('@nosuchlang');
+  });
+});
+
+// ─── Org-qualified mode triggers (#336) ─────────────────────────────────────
+
+// Home (request-org) modes stay bare; foreign published modes are merged in
+// as `<orgslug>/<slug>` by the worker. Bare tokens must never reach the
+// qualified pool, and qualified tokens get the same cascade within it.
+const crossOrgModes: AvailableOption[] = [
+  { name: 'translation-coach', label: 'Translation Coach' },
+  { name: 'obt-coach', label: 'Home OBT Coach' },
+  { name: 'pbt/obt-coach', label: 'OBT Coach', aliases: ['pbt/obt'] },
+  { name: 'pbt/oral-storying', label: 'Oral Storying' },
+  { name: 'test-organization/translation-coach', label: 'TO Translation Coach' },
+];
+
+describe('classifyTriggers — bare tokens never reach org-qualified modes (#336)', () => {
+  const ctx = () => buildCtx({ availableModes: crossOrgModes });
+
+  it('#obt never matches pbt/obt-coach (bare tokens stay in the bare pool)', () => {
+    const bareOnly: AvailableOption[] = crossOrgModes.filter((m) => m.name !== 'obt-coach');
+    const result = classifyTriggers('#obt hi', buildCtx({ availableModes: bareOnly }));
+    expect(result.modeName).toBeUndefined();
+    expect(result.strippedMessage).toBe('#obt hi');
+    expect(result.unmatchedTriggers.map((t) => t.rawToken)).toEqual(['obt']);
+  });
+
+  it('#pbt (a bare token that is a prefix of a qualified name) never selects pbt/obt-coach', () => {
+    const onlyForeign: AvailableOption[] = [{ name: 'pbt/obt-coach', label: 'OBT Coach' }];
+    const result = classifyTriggers('#pbt hi', buildCtx({ availableModes: onlyForeign }));
+    expect(result.modeName).toBeUndefined();
+    expect(result.unmatchedTriggers.map((t) => t.rawToken)).toEqual(['pbt']);
+  });
+
+  it('#obt prefix-matches the HOME obt-coach even though a foreign obt-coach exists', () => {
+    const result = classifyTriggers('#obt hi', ctx());
+    expect(result.modeName).toBe('obt-coach');
+    expect(result.strippedMessage).toBe('hi');
+  });
+
+  it('#translation-coach resolves to the home mode, not the foreign one with the same slug', () => {
+    const result = classifyTriggers('#translation-coach hi', ctx());
+    expect(result.modeName).toBe('translation-coach');
+  });
+});
+
+describe('classifyTriggers — qualified tokens get the cascade within the qualified pool (#336)', () => {
+  const ctx = () => buildCtx({ availableModes: crossOrgModes });
+
+  it('#PBT/obt-coach matches exactly, case-insensitively, returning the canonical name', () => {
+    const result = classifyTriggers('#PBT/obt-coach hi', ctx());
+    expect(result.modeName).toBe('pbt/obt-coach');
+    expect(result.strippedMessage).toBe('hi');
+  });
+
+  it('#pbt/obt exact-matches the qualified alias', () => {
+    expect(classifyTriggers('#pbt/obt hi', ctx()).modeName).toBe('pbt/obt-coach');
+  });
+
+  it('#pbt/obt-c prefix-matches within the qualified pool', () => {
+    expect(classifyTriggers('#pbt/obt-c hi', ctx()).modeName).toBe('pbt/obt-coach');
+  });
+
+  it('#pbt/obt-caoch fuzzy-matches within the qualified pool', () => {
+    expect(classifyTriggers('#pbt/obt-caoch hi', ctx()).modeName).toBe('pbt/obt-coach');
+  });
+
+  it('an ambiguous qualified prefix (#pbt/o) is unmatched, not a guess', () => {
+    const result = classifyTriggers('#pbt/o hi', ctx());
+    expect(result.modeName).toBeUndefined();
+    expect(result.unmatchedTriggers.map((t) => t.rawToken)).toEqual(['pbt/o']);
+  });
+
+  it('a qualified token never falls back to the bare pool (#nowhere/translation-coach)', () => {
+    const result = classifyTriggers('#nowhere/translation-coach hi', ctx());
+    expect(result.modeName).toBeUndefined();
+    expect(result.strippedMessage).toBe('#nowhere/translation-coach hi');
+  });
+
+  it('a qualified language token cannot match a language option', () => {
+    const result = classifyTriggers('@x/english hi', ctx());
+    expect(result.languageName).toBeUndefined();
+    expect(result.unmatchedTriggers.map((t) => t.rawToken)).toEqual(['x/english']);
+  });
+});
+
+describe('classifyTriggers — match provenance via modeMatchTier (admin-portal#345)', () => {
+  const ctx = {
+    availableModes: [
+      { name: 'mast-methodology', label: 'MAST', aliases: ['mast-old'] },
+      { name: 'spoken', label: 'Spoken' },
+    ],
+    availableLanguages: [],
+  };
+
+  it('reports the alias tier when an old slug matched', () => {
+    const result = classifyTriggers('#mast-old', ctx);
+    expect(result.modeName).toBe('mast-methodology');
+    expect(result.modeMatchTier).toBe('alias');
+  });
+
+  it('a clear token carries no tier', () => {
+    const result = classifyTriggers('#Default', ctx);
+    expect(result.clearMode).toBe(true);
+    expect('modeMatchTier' in result).toBe(false);
+  });
+});
+
+describe('classifyTriggers — modeMatchTier (admin-portal#345)', () => {
+  it('reports the tier of the matched #mode token, and omits it when no mode matched', () => {
+    const ctx = { availableModes: modes, availableLanguages: [] };
+    expect(classifyTriggers('#spoken hi', ctx).modeMatchTier).toBe('exact');
+    expect(classifyTriggers('#mast hi', ctx).modeMatchTier).toBe('prefix');
+    expect(classifyTriggers('#spokne hi', ctx).modeMatchTier).toBe('fuzzy');
+    expect('modeMatchTier' in classifyTriggers('#zzz-nothing hi', ctx)).toBe(false);
+  });
+});

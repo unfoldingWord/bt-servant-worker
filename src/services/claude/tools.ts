@@ -3,11 +3,11 @@
  *
  * Claude has access to two meta-tools:
  * - execute_code: Run JS in QuickJS sandbox with MCP tool access
- * - get_tool_definitions: Get full schemas for MCP tools
+ * - get_tool_definitions: Get full descriptions and schemas for MCP tools
  *
  * MCP tools are NOT exposed directly to Claude. Instead:
  * - System prompt shows a compact catalog (name + summary)
- * - Claude calls get_tool_definitions to learn full schemas
+ * - Claude calls get_tool_definitions to learn full descriptions and schemas
  * - Claude uses execute_code to call MCP tools
  */
 
@@ -15,9 +15,28 @@ import Anthropic from '@anthropic-ai/sdk';
 import { JSONSchema, ToolCatalog } from '../mcp/types.js';
 
 /**
+ * Options shared by the tool builders.
+ *
+ * `hasMemory` (default true) — when false (#392 `suppress_memory`) the memory
+ * tools are not registered AND `execute_code`'s guidance stops naming them,
+ * so the model is never told those tools exist for this turn.
+ */
+export interface BuildToolsOptions {
+  hasModes?: boolean;
+  hasMemory?: boolean;
+}
+
+/** Internal tool names `execute_code` must never be asked to call from inside the sandbox. */
+function internalToolNamesForGuidance(hasMemory: boolean): string {
+  const memory = hasMemory ? ['update_memory', 'read_memory'] : [];
+  return [...memory, 'attach_audio', 'request_audio', 'read_r2_object'].join(', ');
+}
+
+/**
  * Build execute_code tool definition
  */
-export function buildExecuteCodeTool(): Anthropic.Tool {
+export function buildExecuteCodeTool(opts?: Pick<BuildToolsOptions, 'hasMemory'>): Anthropic.Tool {
+  const internalTools = internalToolNamesForGuidance(opts?.hasMemory ?? true);
   return {
     name: 'execute_code',
     description: `Execute JavaScript code in a sandboxed QuickJS environment.
@@ -29,7 +48,7 @@ const result = await tool_name({ param: "value" });
 __result__ = result;
 
 AVAILABLE: console.log/info/warn/error, JSON, all MCP tool functions (e.g. fetch_scripture, search_resources)
-NOT AVAILABLE: fetch, require, import, process, eval, Function constructor, internal tools (update_memory, read_memory, attach_audio, request_audio, read_r2_object — call these directly as tool calls, never from inside execute_code)
+NOT AVAILABLE: fetch, require, import, process, eval, Function constructor, internal tools (${internalTools} — call these directly as tool calls, never from inside execute_code)
 
 RESOURCE LIMITS:
 - Maximum 10 MCP tool calls per execute_code invocation (hard limit - execution fails if exceeded)
@@ -58,7 +77,7 @@ export function buildGetToolDefinitionsTool(): Anthropic.Tool {
   return {
     name: 'get_tool_definitions',
     description:
-      'Get the full JSON Schema definitions for one or more MCP tools. Use this to understand the exact parameters a tool accepts before calling it.',
+      "Get the full definitions for one or more MCP tools: each tool's description (the server's own usage guidance) and its input JSON Schema. Use this to understand what a tool does and the exact parameters it accepts before calling it.",
     input_schema: {
       type: 'object',
       properties: {
@@ -292,7 +311,7 @@ export function buildListModesTool(): Anthropic.Tool {
   return {
     name: 'list_modes',
     description:
-      'List all available assistant modes and which mode is currently active. Modes change how the assistant behaves (e.g., different methodology, instructions, or persona).',
+      "List all available assistant modes and which mode is currently active. Modes change how the assistant behaves (e.g., different methodology, instructions, or persona). Each entry carries its publishing org: modes from this organization have a bare name and org null; modes published by another organization are named '<org>/<mode>' and carry that org's name.",
     input_schema: {
       type: 'object',
       properties: {},
@@ -308,13 +327,14 @@ export function buildSwitchModeTool(): Anthropic.Tool {
   return {
     name: 'switch_mode',
     description:
-      'Switch the assistant to a different mode. The change takes effect on the next message. Pass the mode name to switch to, or null to clear the current mode and return to the default.',
+      "Switch the assistant to a different mode. The change takes effect on the next message. Pass the mode name exactly as list_modes returns it — a bare name for this organization's modes, or the org-qualified '<org>/<mode>' name for a mode published by another organization — or null to clear the current mode and return to the default.",
     input_schema: {
       type: 'object',
       properties: {
         mode: {
           oneOf: [{ type: 'string' }, { type: 'null' }],
-          description: 'The name of the mode to switch to, or null to clear the current mode.',
+          description:
+            "The name of the mode to switch to (bare, or org-qualified as '<org>/<mode>' for another organization's mode), or null to clear the current mode.",
         },
       },
       required: ['mode'],
@@ -336,15 +356,15 @@ export function buildSwitchModeTool(): Anthropic.Tool {
  * - Forces Claude to be intentional about which tools to use
  * - Full schemas are loaded on-demand, not upfront
  */
-export function buildAllTools(
-  _catalog: ToolCatalog,
-  opts?: { hasModes?: boolean }
-): Anthropic.Tool[] {
+export function buildAllTools(_catalog: ToolCatalog, opts?: BuildToolsOptions): Anthropic.Tool[] {
+  const hasMemory = opts?.hasMemory ?? true;
   const tools: Anthropic.Tool[] = [
-    buildExecuteCodeTool(),
+    buildExecuteCodeTool({ hasMemory }),
     buildGetToolDefinitionsTool(),
-    buildReadMemoryTool(),
-    buildUpdateMemoryTool(),
+    // #392: omitted entirely when the request suppressed memory — the handlers
+    // would only answer "Memory is not available", so exposing them wastes an
+    // iteration and contradicts the (also omitted) memory_instructions slot.
+    ...(hasMemory ? [buildReadMemoryTool(), buildUpdateMemoryTool()] : []),
     buildRequestAudioTool(), // Always available — TTS is a platform capability, not org-gated
     buildGenerateScripturePdfTool(), // Always available — short-circuits to error if ptxprint-mcp not registered for the org
     buildPrepareUsfmSourceTool(),
@@ -463,20 +483,27 @@ export function isR2KeyInput(input: unknown): input is { r2_key: string } {
   return typeof key === 'string' && key.length > 0 && key.length <= MAX_R2_KEY_LENGTH;
 }
 
+/** One entry in the get_tool_definitions result. */
+export interface ToolDefinition {
+  /** The server-authored description, in full (the prompt catalog only shows a one-line summary). */
+  description: string;
+  inputSchema: JSONSchema;
+}
+
 /**
  * Get tool definitions from catalog
  */
 export function getToolDefinitions(
   catalog: ToolCatalog,
   toolNames: string[]
-): Record<string, JSONSchema> {
-  const definitions: Record<string, JSONSchema> = {};
+): Record<string, ToolDefinition> {
+  const definitions: Record<string, ToolDefinition> = {};
 
   for (const name of toolNames) {
     const tool = catalog.tools.find((t) => t.name === name);
     if (tool) {
       // eslint-disable-next-line security/detect-object-injection -- name is from controlled toolNames array
-      definitions[name] = tool.inputSchema;
+      definitions[name] = { description: tool.description, inputSchema: tool.inputSchema };
     }
   }
 

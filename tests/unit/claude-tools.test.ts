@@ -31,6 +31,7 @@ describe('buildGetToolDefinitionsTool', () => {
 
     expect(tool.name).toBe('get_tool_definitions');
     expect(tool.description).toContain('JSON Schema');
+    expect(tool.description).toContain('description');
     expect(tool.input_schema.type).toBe('object');
     expect(tool.input_schema.required).toContain('tool_names');
   });
@@ -81,6 +82,35 @@ describe('buildAllTools', () => {
   });
 });
 
+describe('buildAllTools — memory gating (#392)', () => {
+  const catalog = buildToolCatalog([], []);
+
+  it('omits both memory tools and stops naming them when hasMemory is false', () => {
+    const tools = buildAllTools(catalog, { hasMemory: false });
+    const names = tools.map((t) => t.name);
+
+    expect(tools.length).toBe(7);
+    expect(names).not.toContain('read_memory');
+    expect(names).not.toContain('update_memory');
+    expect(names).toContain('execute_code');
+    expect(names).toContain('request_audio');
+    const executeCode = tools.find((t) => t.name === 'execute_code');
+    expect(executeCode?.description).not.toContain('update_memory');
+    expect(executeCode?.description).not.toContain('read_memory');
+    expect(executeCode?.description).toContain('attach_audio, request_audio, read_r2_object');
+  });
+
+  it('keeps the memory tools by default and when hasMemory is true', () => {
+    for (const tools of [buildAllTools(catalog), buildAllTools(catalog, { hasMemory: true })]) {
+      const names = tools.map((t) => t.name);
+      expect(names).toContain('read_memory');
+      expect(names).toContain('update_memory');
+      const executeCode = tools.find((t) => t.name === 'execute_code');
+      expect(executeCode?.description).toContain('update_memory, read_memory, attach_audio');
+    }
+  });
+});
+
 describe('isBuiltInTool', () => {
   it('should identify built-in tools', () => {
     expect(isBuiltInTool('execute_code')).toBe(true);
@@ -123,7 +153,10 @@ describe('getToolDefinitions', () => {
     const defs = getToolDefinitions(catalog, ['tool1']);
 
     expect(Object.keys(defs)).toEqual(['tool1']);
-    expect(defs['tool1']).toBeDefined();
+    expect(defs['tool1']).toEqual({
+      description: 'Tool 1',
+      inputSchema: { type: 'object', properties: { a: { type: 'string' } } },
+    });
   });
 
   it('should skip unknown tools', () => {
@@ -131,6 +164,29 @@ describe('getToolDefinitions', () => {
     const defs = getToolDefinitions(catalog, ['nonexistent']);
 
     expect(Object.keys(defs)).toHaveLength(0);
+  });
+});
+
+describe('getToolDefinitions - descriptions (#342)', () => {
+  it('returns the full description, not the truncated catalog summary', () => {
+    // Server-authored guidance (e.g. "call list_versions first") lives past the
+    // first sentence, which is all the prompt catalog shows.
+    const description =
+      'Fetch a passage. Always call list_versions first; do NOT guess version codes like kjv or niv.';
+    const catalog = buildToolCatalog(
+      [
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          tools: [{ name: 'get_reference', description, inputSchema: { type: 'object' } }],
+        },
+      ],
+      [{ id: 's1', name: 'S1', url: 'http://test', enabled: true, priority: 1 }]
+    );
+
+    expect(getToolDefinitions(catalog, ['get_reference'])['get_reference']?.description).toBe(
+      description
+    );
   });
 });
 

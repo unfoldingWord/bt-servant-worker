@@ -185,6 +185,37 @@ describe('buildSystemPrompt - memory TOC', () => {
   });
 });
 
+describe('buildSystemPrompt - memory suppression (#392)', () => {
+  it('drops memory_instructions AND the TOC when memoryEnabled is false', () => {
+    const toc = '- **Progress** (1.2 KB) [pinned]\n\nTotal: 1.2 KB / 128.0 KB';
+    const prompt = buildSystemPrompt(
+      createEmptyCatalog(),
+      defaultPrefs,
+      [],
+      DEFAULT_PROMPT_VALUES,
+      { memoryTOC: toc, memoryEnabled: false }
+    );
+    expect(prompt).not.toContain(DEFAULT_PROMPT_VALUES.memory_instructions);
+    expect(prompt).not.toContain('- **Progress**');
+    // Everything around the memory slot is untouched.
+    expect(prompt).toContain(DEFAULT_PROMPT_VALUES.client_instructions);
+    expect(prompt).toContain(DEFAULT_PROMPT_VALUES.closing);
+  });
+
+  it('keeps memory_instructions when memoryEnabled is true or omitted', () => {
+    for (const options of [undefined, { memoryEnabled: true }]) {
+      const prompt = buildSystemPrompt(
+        createEmptyCatalog(),
+        defaultPrefs,
+        [],
+        DEFAULT_PROMPT_VALUES,
+        options
+      );
+      expect(prompt).toContain(DEFAULT_PROMPT_VALUES.memory_instructions);
+    }
+  });
+});
+
 describe('buildSystemPrompt - audio tool guidance', () => {
   it('includes audio response guidance in system prompt', () => {
     const prompt = buildSystemPrompt(createEmptyCatalog(), defaultPrefs, [], DEFAULT_PROMPT_VALUES);
@@ -377,6 +408,81 @@ describe('buildSystemPrompt - media formatting rules (non-overridable)', () => {
   });
 });
 
+describe('buildSystemPrompt - resource availability rules (non-overridable, #342)', () => {
+  const HEADING = '## Never invent resource availability';
+
+  it('grounds availability claims in tool results from this turn', () => {
+    const prompt = buildSystemPrompt(createEmptyCatalog(), defaultPrefs, [], DEFAULT_PROMPT_VALUES);
+    expect(prompt).toContain(HEADING);
+    expect(prompt).toContain('if a tool returned it during this turn');
+    expect(prompt).toContain('version-listing tool of each scripture server');
+    expect(prompt).toContain('check the other scripture servers');
+    expect(prompt).toContain('NEVER offer a substitute version that no tool returned');
+  });
+
+  // The cross-server check must be conditioned on the user naming a version.
+  // The unconditioned wording shipped in #446 made the model fetch the same
+  // passage from a second server on ~25% of ordinary turns (prod, 2026-11-03),
+  // doubling median turn time.
+  it('scopes the cross-server check to a named version and keeps ordinary passages on one server', () => {
+    const prompt = buildSystemPrompt(createEmptyCatalog(), defaultPrefs, [], DEFAULT_PROMPT_VALUES);
+    const start = prompt.indexOf(HEADING);
+    const rule = prompt.slice(start, prompt.indexOf('\n\n## ', start + HEADING.length));
+    expect(rule).toContain('asks for a passage in a named version');
+    expect(rule).toContain('fetch it from one server');
+    expect(rule).toContain('Do not fetch the same passage from a second server');
+    expect(rule).not.toContain('If one server does not have a requested version, check');
+  });
+
+  it('survives when every overridable slot is replaced', () => {
+    const custom = {
+      identity: 'X_IDENTITY',
+      methodology: 'X_METHODOLOGY',
+      tool_guidance: 'X_TOOL_GUIDANCE',
+      instructions: 'X_INSTRUCTIONS',
+      client_instructions: 'X_CLIENT_INSTRUCTIONS',
+      memory_instructions: 'X_MEMORY',
+      closing: 'X_CLOSING',
+    };
+    const prompt = buildSystemPrompt(createEmptyCatalog(), defaultPrefs, [], custom);
+    expect(prompt).toContain(HEADING);
+  });
+});
+
+describe('buildSystemPrompt - resource availability rules: placement and scope', () => {
+  const HEADING = '## Never invent resource availability';
+
+  it('is present in voice mode too, and sits before the closing', () => {
+    const prompt = buildSystemPrompt(
+      createEmptyCatalog(),
+      defaultPrefs,
+      [],
+      DEFAULT_PROMPT_VALUES,
+      { isVoiceMessage: true }
+    );
+    expect(prompt).toContain(HEADING);
+    expect(prompt.indexOf(HEADING)).toBeLessThan(prompt.indexOf(DEFAULT_PROMPT_VALUES.closing));
+  });
+
+  it('names no specific server or version', () => {
+    const prompt = buildSystemPrompt(createEmptyCatalog(), defaultPrefs, [], DEFAULT_PROMPT_VALUES);
+    const start = prompt.indexOf(HEADING);
+    const rule = prompt.slice(start, prompt.indexOf('\n\n## ', start + HEADING.length));
+    for (const name of [
+      'KJV',
+      'NIV',
+      'ESV',
+      'ASV',
+      'BSB',
+      'aquifer',
+      'yaapi',
+      'translation-helps',
+    ]) {
+      expect(rule).not.toContain(name);
+    }
+  });
+});
+
 describe('buildSystemPrompt - language guidance', () => {
   it('includes language guidance section when languageDocument is provided', () => {
     const prompt = buildSystemPrompt(
@@ -522,5 +628,47 @@ describe('buildSystemPrompt - unmatched triggers section: empty options', () => 
     );
     expect(prompt).toContain('Unrecognized #mode: "spoken"');
     expect(prompt).toContain('(none configured)');
+  });
+});
+
+// ─── Trigger-only section (#360) ─────────────────────────────────────────────
+
+/** Build a prompt with default fixtures, varying only the options under test. */
+function promptWith(options: Parameters<typeof buildSystemPrompt>[4]): string {
+  return buildSystemPrompt(createEmptyCatalog(), defaultPrefs, [], DEFAULT_PROMPT_VALUES, options);
+}
+
+describe('buildSystemPrompt - trigger-only section (#360)', () => {
+  it('is absent for an ordinary turn', () => {
+    expect(promptWith(undefined)).not.toContain('## Trigger-Only Message');
+  });
+
+  it('names the applied language and demands a one-sentence confirmation', () => {
+    const prompt = promptWith({ triggerOnly: { language: 'Hindi' } });
+    expect(prompt).toContain('## Trigger-Only Message');
+    expect(prompt).toContain('Selected language is now: **Hindi**');
+    expect(prompt).toContain('single short sentence confirming the change');
+  });
+
+  it('names the applied mode', () => {
+    expect(promptWith({ triggerOnly: { mode: 'DBS Coach' } })).toContain(
+      'Mode is now: **DBS Coach**'
+    );
+  });
+
+  it('reports both selections when a combined trigger applied both', () => {
+    const prompt = promptWith({ triggerOnly: { mode: 'Spoken', language: 'Hindi' } });
+    expect(prompt).toContain('Mode is now: **Spoken**');
+    expect(prompt).toContain('Selected language is now: **Hindi**');
+  });
+
+  it('describes clear-intent tokens as reverting to the default', () => {
+    const prompt = promptWith({ triggerOnly: { clearedLanguage: true, clearedMode: true } });
+    expect(prompt).toContain('Mode was cleared');
+    expect(prompt).toContain('Language selection was cleared');
+  });
+
+  it('tells the model not to call tools for a trigger-only turn', () => {
+    expect(promptWith({ triggerOnly: { language: 'Hindi' } })).toContain('Do not call any tools');
   });
 });

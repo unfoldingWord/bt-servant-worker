@@ -21,6 +21,7 @@
  * markers `\zaln-s`/`\w` in en_ult/en_ust); tracked as v1.1 follow-up.
  */
 
+import { sha256Hex } from '../../utils/crypto.js';
 import { RequestLogger } from '../../utils/logger.js';
 import { BOOK_INDEX } from './presets.js';
 import { PayloadSource } from './types.js';
@@ -44,10 +45,7 @@ export class UsfmSourceError extends Error {
   constructor(
     message: string,
     public readonly cause:
-      | 'unsupported_translation'
-      | 'unknown_book'
-      | 'fetch_failed'
-      | 'r2_upload_failed'
+      'unsupported_translation' | 'unknown_book' | 'fetch_failed' | 'r2_upload_failed'
   ) {
     super(message);
     this.name = 'UsfmSourceError';
@@ -118,11 +116,6 @@ export function buildUsfmPublicUrl(baseUrl: string, key: string): string {
   return `${base}/public/ptxprint/${key}`;
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const buf = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 async function fetchUsfmBytes(url: string, logger: RequestLogger): Promise<Uint8Array> {
   const start = Date.now();
   logger.log('usfm_upstream_fetch_start', { url });
@@ -139,6 +132,9 @@ async function fetchUsfmBytes(url: string, logger: RequestLogger): Promise<Uint8
     throw new UsfmSourceError(`Network error fetching USFM from upstream: ${url}`, 'fetch_failed');
   }
   if (!response.ok) {
+    // Best-effort body to enrich the error log immediately below. The HTTP error
+    // is always logged, so a failed .text() read degrades to a placeholder — not
+    // a silent swallow.
     const bodyPeek = await response.text().catch(() => '<unreadable>');
     logger.error('usfm_upstream_fetch_http_error', null, {
       url,

@@ -5,6 +5,9 @@
 name = "bt-servant-worker"
 main = "src/index.ts"
 compatibility_date = "2024-01-01"
+# Matches wrangler.toml: the otel-cf-workers runtime (loaded via src/index.ts)
+# needs AsyncLocalStorage, so the test worker pool requires nodejs_compat too.
+compatibility_flags = ["nodejs_compat"]
 
 [observability]
 enabled = true
@@ -16,6 +19,8 @@ MAX_ORCHESTRATION_ITERATIONS = "10"
 CODE_EXEC_TIMEOUT_MS = "30000"
 MAX_MCP_CALLS_PER_EXECUTION = "10"
 DEFAULT_ORG = "unfoldingWord"
+# #311: wa.me share number for first-contact welcome tests.
+WHATSAPP_NUMBER = "15558196461"
 
 # KV Namespaces
 [[kv_namespaces]]
@@ -33,6 +38,11 @@ id = "d7149c3d69f34cff87146557163f0a6c"
 [[kv_namespaces]]
 binding = "PROMPT_OVERRIDES"
 id = "c1828624ab434f079776bddd171882d9"
+
+# Partner API keys (admin-portal#354) — emulated locally in tests; id unused.
+[[kv_namespaces]]
+binding = "API_KEYS"
+id = "api-keys-test"
 
 # R2 Object Storage (TTS audio) — local emulated bucket for tests
 [[r2_buckets]]
@@ -53,6 +63,11 @@ bucket_name = "bt-servant-ptxprint-test"
 name = "USER_DO"
 class_name = "UserDO"
 
+# Single writer for partner API key administration (admin-portal#354).
+[[durable_objects.bindings]]
+name = "PARTNER_KEY_STORE"
+class_name = "PartnerKeyStoreDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["UserSession"]
@@ -65,3 +80,7 @@ new_sqlite_classes = ["UserQueue"]
 tag = "v3"
 renamed_classes = [{from = "UserSession", to = "UserDO"}]
 deleted_classes = ["UserQueue"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["PartnerKeyStoreDO"]

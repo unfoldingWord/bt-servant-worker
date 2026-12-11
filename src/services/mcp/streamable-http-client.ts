@@ -19,9 +19,10 @@
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/cfworker';
 
 import { MCPError, MCPResponseTooLargeError } from '../../utils/errors.js';
-import { redactArgsForError, RequestLogger, summarizeArgs } from '../../utils/logger.js';
+import { redactArgsForError, RequestLogger, sanitizeArgsForLog } from '../../utils/logger.js';
 import {
   CallMCPToolOptions,
   DEFAULT_MAX_RESPONSE_SIZE_BYTES,
@@ -32,8 +33,15 @@ import {
   MCPToolDefinition,
 } from './types.js';
 import { recordFailure, recordSuccess } from './health.js';
+import { countMetric } from '../telemetry/index.js';
 
 const CLIENT_INFO = { name: 'bt-servant-worker', version: '1.0.0' };
+
+// The SDK's default validator (Ajv) compiles JSON schemas with `new Function`,
+// which workerd forbids — any server whose tools declare `outputSchema` would
+// kill discovery with "Code generation from strings disallowed". The cfworker
+// provider validates by interpretation, no code generation.
+const JSON_SCHEMA_VALIDATOR = new CfWorkerJsonSchemaValidator();
 
 interface ConnectedClient {
   client: Client;
@@ -49,7 +57,7 @@ async function openClient(server: MCPServerConfig): Promise<ConnectedClient> {
     };
   }
   const transport = new StreamableHTTPClientTransport(url, transportOpts);
-  const client = new Client(CLIENT_INFO);
+  const client = new Client(CLIENT_INFO, { jsonSchemaValidator: JSON_SCHEMA_VALIDATOR });
   // The SDK's StreamableHTTPClientTransport types `sessionId` as
   // `string | undefined`, while the consuming `Transport` interface declares
   // it as `string`. Under our `exactOptionalPropertyTypes: true` the two are
@@ -130,8 +138,12 @@ interface SdkToolCallContent {
 }
 
 function extractText(content: Array<{ type?: string; text?: string }>): string {
-  const text = content.find((c) => c.type === 'text' && typeof c.text === 'string');
-  return text?.text ?? JSON.stringify(content);
+  // Servers may split a result across blocks (e.g. translation-helps v2 sends
+  // a summary block followed by the full payload) — keep every text block.
+  const texts = content
+    .filter((c) => c.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text as string);
+  return texts.length > 0 ? texts.join('\n\n') : JSON.stringify(content);
 }
 
 function extractResult(raw: SdkToolCallContent): unknown {
@@ -172,6 +184,7 @@ export function enforceResponseSizeLimit(
   const text = typeof extracted === 'string' ? extracted : JSON.stringify(extracted);
   const size = new TextEncoder().encode(text).byteLength;
   if (size > maxResponseSizeBytes) {
+    countMetric('mcp_response_size_exceeded_total', { server: serverId, reason: 'tool_result' });
     throw new MCPResponseTooLargeError(size, maxResponseSizeBytes, serverId);
   }
 }
@@ -185,7 +198,7 @@ function logToolSuccess(
     server_id: ctx.serverId,
     transport: 'streamable-http',
     tool_name: ctx.toolName,
-    args: summarizeArgs(ctx.args),
+    args: sanitizeArgsForLog(ctx.args),
     duration_ms: ctx.responseTimeMs,
     has_metadata: !!metadata,
     downstream_calls: metadata?.downstream_api_calls,
@@ -236,7 +249,7 @@ export async function callMCPToolViaSdk(
     server_id: server.id,
     transport: 'streamable-http',
     tool_name: toolName,
-    args: summarizeArgs(args),
+    args: sanitizeArgsForLog(args),
   });
   let opened: ConnectedClient | null = null;
   try {

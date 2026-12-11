@@ -5,8 +5,17 @@
  * Accumulates text chunks and sends them on complete, with immediate status updates.
  */
 
-import { Attachment, ChatResponse, ProgressMode, StreamCallbacks } from '../../types/engine.js';
+import {
+  Attachment,
+  ChatResponse,
+  ProgressMode,
+  ShareQrMedia,
+  StreamCallbacks,
+} from '../../types/engine.js';
+import type { StatusKey, StatusUpdate } from '../../i18n/ui-strings.js';
+import { releaseBody } from '../../utils/http.js';
 import { RequestLogger, safeAsync } from '../../utils/logger.js';
+import { countMetric } from '../telemetry/index.js';
 
 export interface ProgressCallbackConfig {
   url: string;
@@ -31,6 +40,9 @@ interface CallbackPayload {
   user_id: string;
   message_key: string;
   timestamp: string;
+  /** Stable status identifier — `type: 'status'` only (#405). */
+  key?: StatusKey;
+  /** Localized status text — `type: 'status'` only. */
   message?: string;
   text?: string;
   error?: string;
@@ -42,15 +54,46 @@ interface CallbackPayload {
    * the same final event that delivers the text.
    */
   attachments?: Attachment[];
+  /**
+   * #392: the turn just appended to the stored thread and the resulting
+   * length — `type: 'complete'` only, and ONLY when the request supplied
+   * `history`. Forwarded verbatim from ChatResponse so a callback client can
+   * append the server-produced turn to its own copy.
+   */
+  history_entry?: ChatResponse['history_entry'];
+  history_length?: number;
+  /**
+   * #474: the one-time share QR — `type: 'complete'` only, and ONLY when the
+   * DO handed one over via `onShareQr` (webhook transport, opted-in caller).
+   */
+  share_qr?: ShareQrMedia;
   /** Group/supergroup chat ID (present only for group chats). */
   chat_id?: string;
   /** Thread ID within a supergroup (present only for threaded chats). */
   thread_id?: string;
 }
 
+/** The #392 receipt fields of a ChatResponse, as a unit. */
+export type HistoryReceipt = Pick<ChatResponse, 'history_entry' | 'history_length'>;
+
+/**
+ * Extract the #392 receipt from a response, or null when the request did not
+ * supply `history` (both fields are absent together by construction).
+ */
+export function historyReceiptOf(response: ChatResponse): HistoryReceipt | null {
+  if (response.history_length === undefined || response.history_entry === undefined) return null;
+  return { history_entry: response.history_entry, history_length: response.history_length };
+}
+
 export class ProgressCallbackSender {
   private accumulatedText = '';
   private logger: RequestLogger | undefined;
+  // #428: non-terminal POSTs in flight. Terminal sends (`complete`/`error`)
+  // await these so a slow progress/status POST can never reach the gateway
+  // after the final message — gateways deliver callbacks in arrival order.
+  private pending = new Set<Promise<void>>();
+  // #474: the turn's one-time share QR, sent on the complete callback.
+  private shareQr: ShareQrMedia | null = null;
 
   constructor(
     private config: ProgressCallbackConfig,
@@ -59,8 +102,30 @@ export class ProgressCallbackSender {
     this.logger = logger;
   }
 
-  async sendStatus(message: string): Promise<void> {
-    await this.post({ type: 'status', message });
+  private track(promise: Promise<void>): Promise<void> {
+    this.pending.add(promise);
+    const remove = () => this.pending.delete(promise);
+    promise.then(remove, remove);
+    return promise;
+  }
+
+  private async awaitPendingSends(terminalType: 'complete' | 'error'): Promise<void> {
+    if (this.pending.size === 0) return;
+    const waitStart = Date.now();
+    const waitedCount = this.pending.size;
+    // allSettled, never all: pending failures are already logged in post()
+    // and must not block the terminal event.
+    await Promise.allSettled([...this.pending]);
+    this.logger?.log('webhook_complete_waited', {
+      terminal_type: terminalType,
+      waited_count: waitedCount,
+      wait_ms: Date.now() - waitStart,
+      user_id: this.config.user_id,
+    });
+  }
+
+  async sendStatus(status: StatusUpdate): Promise<void> {
+    await this.track(this.post({ type: 'status', ...status }));
   }
 
   accumulateProgress(text: string): void {
@@ -69,13 +134,13 @@ export class ProgressCallbackSender {
 
   async sendProgress(): Promise<void> {
     if (this.accumulatedText) {
-      await this.post({ type: 'progress', text: this.accumulatedText });
+      await this.track(this.post({ type: 'progress', text: this.accumulatedText }));
     }
   }
 
   async sendProgressDirect(text: string): Promise<void> {
     if (text) {
-      await this.post({ type: 'progress', text });
+      await this.track(this.post({ type: 'progress', text }));
     }
   }
 
@@ -83,19 +148,80 @@ export class ProgressCallbackSender {
     text: string,
     voiceAudioUrl?: string | null,
     voiceAudioBase64?: string | null,
-    attachments?: Attachment[] | null
+    attachments?: Attachment[] | null,
+    historyReceipt?: HistoryReceipt | null
   ): Promise<void> {
+    await this.awaitPendingSends('complete');
     await this.post({
       type: 'complete',
       ...(text ? { text } : {}),
       ...(voiceAudioUrl ? { voice_audio_url: voiceAudioUrl } : {}),
       ...(voiceAudioBase64 ? { voice_audio_base64: voiceAudioBase64 } : {}),
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      // #392: present only when the request supplied `history`.
+      ...(historyReceipt ?? {}),
+      // #474: present only when a share QR was due this turn.
+      ...(this.shareQr ? { share_qr: this.shareQr } : {}),
     });
   }
 
   async sendError(error: string): Promise<void> {
+    await this.awaitPendingSends('error');
     await this.post({ type: 'error', error });
+  }
+
+  /**
+   * Deliver a one-time mode first-contact welcome (#311) as its own webhook
+   * message, ahead of the model's answer. Sent as a `progress` payload so the
+   * gateway renders it as a standalone message — exactly how iteration deltas
+   * arrive — with zero gateway changes.
+   *
+   * Unlike every other send here this does NOT swallow failures: it awaits the
+   * POST and THROWS on a network error or non-2xx status. The caller writes the
+   * `mode_welcomed` flag only after this resolves, so a failed delivery leaves
+   * the flag unset and the welcome re-emits on the retry. A rare double-send
+   * beats a permanent skip. It deliberately does not touch the progress
+   * accumulator or the iteration/complete delta cursor, so the model's own
+   * streamed deltas keep their prefix invariant.
+   */
+  async sendWelcome(text: string): Promise<void> {
+    if (!text) return;
+    const payload = this.buildPayload({ type: 'progress', text });
+    const ctx = { type: 'welcome', user_id: this.config.user_id };
+    this.logger?.log('webhook_send', {
+      ...ctx,
+      has_text: true,
+      text_length: text.length,
+      has_audio: false,
+      attachment_count: 0,
+    });
+    const response = await this.fetchWithTimeout(payload);
+    this.logger?.log('webhook_response', { ...ctx, status: response.status });
+    countMetric('progress_webhook_total', {
+      type: 'welcome',
+      status: response.ok ? 'success' : 'http_error',
+      status_code: response.status,
+    });
+    if (!response.ok) {
+      this.logger?.warn('webhook_failure', {
+        url: this.config.url,
+        status: response.status,
+        ...ctx,
+      });
+      throw new Error(`welcome webhook returned HTTP ${response.status}`);
+    }
+  }
+
+  /**
+   * #474: carry `qr` as `share_qr` on the `complete` callback. The DO sets it
+   * (via `onShareQr`) before `onComplete` runs.
+   */
+  setShareQr(qr: ShareQrMedia): void {
+    this.shareQr = qr;
+  }
+
+  hasShareQr(): boolean {
+    return this.shareQr !== null;
   }
 
   getAccumulatedText(): string {
@@ -112,6 +238,11 @@ export class ProgressCallbackSender {
     try {
       const response = await this.fetchWithTimeout(fullPayload);
       this.logger?.log('webhook_response', { ...ctx, status: response.status });
+      countMetric('progress_webhook_total', {
+        type: payload.type,
+        status: response.ok ? 'success' : 'http_error',
+        status_code: response.status,
+      });
       if (!response.ok) {
         this.logger?.warn('webhook_failure', {
           url: this.config.url,
@@ -122,6 +253,11 @@ export class ProgressCallbackSender {
     } catch (error) {
       // Non-blocking: webhook failures shouldn't break main flow
       const isTimeout = error instanceof Error && error.name === 'AbortError';
+      countMetric('progress_webhook_total', {
+        type: payload.type,
+        status: 'error',
+        error_name: error instanceof Error ? error.name : 'Error',
+      });
       this.logger?.error('webhook_failure', error, {
         url: this.config.url,
         is_timeout: isTimeout,
@@ -164,16 +300,29 @@ export class ProgressCallbackSender {
     });
   }
 
+  /**
+   * POST one payload to the gateway. Callers use only the status, so the body is
+   * released here: an unread body holds the connection open (see releaseBody), and
+   * a WhatsApp turn posts several progress messages.
+   */
   private async fetchWithTimeout(payload: CallbackPayload): Promise<Response> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10_000);
     try {
-      return await fetch(this.config.url, {
+      const response = await fetch(this.config.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Engine-Token': this.config.token },
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      releaseBody(response, (error) =>
+        this.logger?.warn('webhook_body_release_failed', {
+          error: error.message,
+          type: payload.type,
+          status: response.status,
+        })
+      );
+      return response;
     } finally {
       clearTimeout(timeoutId);
     }
@@ -192,6 +341,15 @@ export const MIN_THROTTLE_SECONDS = 1;
 export interface IncrementalProgressConfig {
   mode: ProgressMode;
   throttleSeconds: number;
+  /**
+   * #428: suppress every intermediate `progress` text send (iteration
+   * narration, periodic/sentence deltas) while keeping `status`, `welcome`,
+   * and the terminal `complete`/`error` events. Set for voice turns, whose
+   * TTS already strips intermediate narration (`extractTtsResponses`) —
+   * without this the same narration reaches the user as interleaved text
+   * bubbles before the voice note.
+   */
+  suppressProgressText?: boolean;
 }
 
 /**
@@ -322,7 +480,20 @@ function buildOnComplete(
     const fullText = response.responses.join('\n');
     const delta = fullText.slice(getLastSentText().length);
     const hasAttachments = !!response.attachments && response.attachments.length > 0;
-    if (!delta && !response.voice_audio_url && !response.voice_audio_base64 && !hasAttachments) {
+    // #392: a client that supplied `history` needs the receipt even when the
+    // text already streamed as progress and the complete carries no delta.
+    const receipt = historyReceiptOf(response);
+    // #474: a due share QR alone is enough to send the complete (the answer
+    // may already have streamed as progress).
+    const hasShareQr = sender.hasShareQr();
+    if (
+      !delta &&
+      !response.voice_audio_url &&
+      !response.voice_audio_base64 &&
+      !hasAttachments &&
+      !receipt &&
+      !hasShareQr
+    ) {
       return;
     }
     runSafe(logger, 'webhook_complete_failed', () =>
@@ -330,7 +501,8 @@ function buildOnComplete(
         delta,
         response.voice_audio_url,
         response.voice_audio_base64,
-        response.attachments
+        response.attachments,
+        receipt
       )
     );
   };
@@ -342,8 +514,9 @@ export function createWebhookCallbacks(
   config?: Partial<IncrementalProgressConfig>
 ): StreamCallbacks {
   const mode = config?.mode ?? DEFAULT_PROGRESS_MODE;
+  const suppressProgressText = config?.suppressProgressText === true;
   const incrementalSender =
-    mode === 'periodic' || mode === 'sentence'
+    (mode === 'periodic' || mode === 'sentence') && !suppressProgressText
       ? new IncrementalProgressSender(sender, logger, config)
       : null;
 
@@ -351,13 +524,13 @@ export function createWebhookCallbacks(
   let lastSentText = '';
 
   const callbacks: StreamCallbacks = {
-    onStatus: (message) => {
+    onStatus: (status) => {
       // In 'complete' mode the caller only wants the final completion event.
       // The synchronous 202 response has already signaled "request received",
       // so a status webhook POST would be noise. Matches the docs on
       // ProgressMode.'complete' ("Legacy behavior - only send on completion").
       if (mode === 'complete') return;
-      runSafe(logger, 'webhook_status_failed', () => sender.sendStatus(message));
+      runSafe(logger, 'webhook_status_failed', () => sender.sendStatus(status));
     },
     onProgress: (text) => {
       if (incrementalSender) {
@@ -371,9 +544,16 @@ export function createWebhookCallbacks(
       incrementalSender?.complete();
       runSafe(logger, 'webhook_error_failed', () => sender.sendError(error));
     },
+    // #311: the welcome is its own message, sent before the model runs. It
+    // rejects on failure (unlike the other callbacks, which log-and-continue)
+    // so the DO withholds the mode_welcomed flag and re-emits on retry.
+    onWelcome: (text) => sender.sendWelcome(text),
+    // #474: webhook-only. The QR rides on the complete callback, after the
+    // answer, so the gateway sends it as its own image in that order.
+    onShareQr: (qr) => sender.setShareQr(qr),
   };
 
-  if (mode === 'iteration') {
+  if (mode === 'iteration' && !suppressProgressText) {
     callbacks.onIterationComplete = (text) => {
       const delta = text.slice(lastSentText.length);
       if (delta) {

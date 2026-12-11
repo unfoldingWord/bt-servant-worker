@@ -1,6 +1,9 @@
 name = "bt-servant-worker"
 main = "src/index.ts"
 compatibility_date = "2024-01-01"
+# Required by @microlabs/otel-cf-workers for AsyncLocalStorage-based trace-context
+# propagation. Top-level flags are inherited by named environments (e.g. staging).
+compatibility_flags = ["nodejs_compat"]
 
 # Tail consumer captures non-ok outcomes (CPU/memory/wall-time exhaustion,
 # uncaught exceptions, isolate eviction) that the producer cannot log from
@@ -29,12 +32,33 @@ head_sampling_rate = 1
 cpu_ms = 300000
 
 [vars]
-ENVIRONMENT = "development"
+# The top-level [vars] block IS the production config: the Deploy workflow runs
+# `wrangler deploy` with no `--env` flag (.github/workflows/deploy.yml). Only
+# consumers are the three `service.namespace` telemetry sites, so this is a
+# telemetry-labelling change and nothing more. `wrangler dev` reports
+# "production" too, which is harmless — telemetry is a no-op locally without
+# OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_COLLECTOR_TOKEN.
+ENVIRONMENT = "production"
 MAX_ORCHESTRATION_ITERATIONS = "100"
 CODE_EXEC_TIMEOUT_MS = "30000"
 MAX_MCP_CALLS_PER_EXECUTION = "10"
 MAX_MCP_CALLS_PER_REQUEST = "100"
 DEFAULT_ORG = "unfoldingWord"
+# WhatsApp business number (E.164 digits, no `+`) for the per-mode wa.me share
+# link in first-contact welcomes (#311). Non-secret, so it lives in [vars], not
+# a wrangler secret. Same var/value the portal reads for its share panel.
+WHATSAPP_NUMBER = "15558196461"
+# Admin key enforcement. "false" (or unset/blank) keeps ENGINE_API_KEY accepted
+# on the admin routes during the switch-over; "true" (or any other value: fails
+# closed) means only the ADMIN_API_KEY secret may use them. No effect while
+# ADMIN_API_KEY is unset. See README "Authentication".
+ADMIN_KEY_REQUIRED = "true"
+# Verbatim relay (#462): comma-separated MCP server ids allowed to publish
+# `_meta["bt/relay"]` blocks. Empty = off (default). Do not enable in
+# production until staging has been validated with a concrete server id.
+RELAY_SERVER_IDS = ""
+# Verbatim relay (#462): comma-separated mode slugs where relay may run. Empty = off.
+RELAY_MODES = ""
 
 # KV Namespaces
 [[kv_namespaces]]
@@ -52,6 +76,11 @@ id = "d7149c3d69f34cff87146557163f0a6c"
 [[kv_namespaces]]
 binding = "PROMPT_OVERRIDES"
 id = "c1828624ab434f079776bddd171882d9"
+
+# Partner API keys (admin-portal#354). SHA-256-keyed records, never plaintext.
+[[kv_namespaces]]
+binding = "API_KEYS"
+id = "db5c2236e33d41f3a95e550de2011da1"
 
 # Workers AI
 [ai]
@@ -76,6 +105,11 @@ bucket_name = "bt-servant-ptxprint"
 name = "USER_DO"
 class_name = "UserDO"
 
+# Single writer for partner API key administration (admin-portal#354).
+[[durable_objects.bindings]]
+name = "PARTNER_KEY_STORE"
+class_name = "PartnerKeyStoreDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["UserSession"]
@@ -88,6 +122,13 @@ new_sqlite_classes = ["UserQueue"]
 tag = "v3"
 renamed_classes = [{from = "UserSession", to = "UserDO"}]
 deleted_classes = ["UserQueue"]
+
+# v4 (PartnerKeyStoreDO) is applied on staging and production: #483 declared
+# it with a stub class, which #475 replaced with the real implementation.
+# Replacing a class body needs no new migration tag.
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["PartnerKeyStoreDO"]
 
 # ──── Staging environment ────
 [env.staging]
@@ -107,6 +148,19 @@ CODE_EXEC_TIMEOUT_MS = "30000"
 MAX_MCP_CALLS_PER_EXECUTION = "10"
 MAX_MCP_CALLS_PER_REQUEST = "100"
 DEFAULT_ORG = "unfoldingWord"
+# See top-level [vars] note. Same wa.me share number as prod/portal (#311).
+WHATSAPP_NUMBER = "15558196461"
+# See top-level [vars] note on admin key enforcement.
+ADMIN_KEY_REQUIRED = "true"
+# Verbatim relay (#462): staging only, for the obs-5m-mcp server of the unfoldingWord org.
+RELAY_SERVER_IDS = "obs-5m"
+# Verbatim relay (#462): staging only, the OBS 5-minute study mode.
+RELAY_MODES = "5mobs-translation"
+# Model fallback chain (#403), last tier: a non-Claude model via OpenRouter. Set
+# on staging first so its answers can be checked (quality, theology) with the
+# FALLBACK_FORCE_ROUTE drill before production gets a value. Needs the
+# OPENROUTER_API_KEY secret or the tier is simply absent. See README "Model fallback".
+OPENROUTER_ALT_MODEL = "openai/gpt-5.4"
 
 [[env.staging.kv_namespaces]]
 binding = "ORG_ADMIN_KEYS"
@@ -124,6 +178,11 @@ id = "f0783f5b724b427d94245ecbf810a267"
 binding = "PROMPT_OVERRIDES"
 id = "1416f321fbda450095214111d38d211a"
 
+# Partner API keys (admin-portal#354).
+[[env.staging.kv_namespaces]]
+binding = "API_KEYS"
+id = "dca367a5e27445a79223f9c599d2394f"
+
 [env.staging.ai]
 binding = "AI"
 
@@ -138,3 +197,7 @@ bucket_name = "bt-servant-ptxprint-staging"
 [[env.staging.durable_objects.bindings]]
 name = "USER_DO"
 class_name = "UserDO"
+
+[[env.staging.durable_objects.bindings]]
+name = "PARTNER_KEY_STORE"
+class_name = "PartnerKeyStoreDO"

@@ -1,0 +1,17 @@
+diff --git a/dist/commonjs/index.js b/dist/commonjs/index.js
+index 48cf0d3dabc885249c65909c4912712c834786f5..9a4d4c2d02d4ac1ad6fba7c418e9a78e84d2cd72 100644
+--- a/dist/commonjs/index.js
++++ b/dist/commonjs/index.js
+@@ -330,4 +330,11 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, isTop) {
+     }
+     return acc;
+ }
++// [bt-servant patch] Restore the callable CommonJS default export. Upstream 5.x
++// ships an object-only CJS export (`exports.expand = expand`), which breaks
++// consumers that call `require('brace-expansion')` directly — notably
++// minimatch@3, pinned by ESLint 9 internals (@eslint/config-array, eslintrc).
++// Make the default export the `expand` function while preserving the named
++// `expand`/`EXPANSION_MAX*` properties that minimatch@10+ destructure.
++module.exports = Object.assign(expand, module.exports);
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file

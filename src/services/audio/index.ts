@@ -9,6 +9,10 @@ export {
   voiceSubmissionKeyToUrl,
   uploadVoiceSubmission,
   VOICE_SUBMISSION_PREFIX,
+  partnerOwnsAudioKey,
+  partnerAudioKeyFor,
+  partnerVoiceSubmissionOwner,
+  isPartnerVoiceSubmissionKey,
 } from './r2-storage.js';
 export type {
   TranscriptionResult,
@@ -21,4 +25,5 @@ export {
   MAX_AUDIO_SIZE_BYTES,
   MAX_TTS_INPUT_CHARS,
   normalizeAudioFormat,
+  voiceFormatSpec,
 } from './types.js';

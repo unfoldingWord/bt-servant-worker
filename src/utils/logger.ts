@@ -29,22 +29,46 @@ function buildLogEntry(
   return entry;
 }
 
+// ── Optional log sink (dependency-injected by the telemetry layer) ───────────
+// M2 tees every structured log to OTLP logs. To keep this util a pure, zero-
+// service-dependency module (and to categorically avoid a logger↔telemetry
+// import cycle), telemetry registers its emitter here via `setLogSink` instead
+// of logger importing telemetry. When no sink is registered (endpoint unset, or
+// in tests) logging is exactly the prior console-only behavior.
+export type LogLevel = 'info' | 'warn' | 'error';
+export type LogSink = (level: LogLevel, entry: LogEntry) => void;
+
+let logSink: LogSink | null = null;
+
+/**
+ * Register (or clear, with `null`) the OTLP log sink. The sink MUST NOT throw —
+ * it is invoked on the hot logging path and any failure must stay inside the
+ * telemetry layer, never break console logging.
+ */
+export function setLogSink(sink: LogSink | null): void {
+  logSink = sink;
+}
+
 export function log(entry: LogEntry): void {
   // eslint-disable-next-line no-console
   console.log(JSON.stringify(entry));
+  logSink?.('info', entry);
 }
 
 export function logInfo(entry: LogEntry): void {
   // eslint-disable-next-line no-console
   console.info(JSON.stringify(entry));
+  logSink?.('info', entry);
 }
 
 export function logWarn(entry: LogEntry): void {
   console.warn(JSON.stringify(entry));
+  logSink?.('warn', entry);
 }
 
 export function logError(entry: LogEntry & { error: string; stack?: string | undefined }): void {
   console.error(JSON.stringify(entry));
+  logSink?.('error', entry);
 }
 
 /**
@@ -68,8 +92,14 @@ export function createRequestLogger(requestId: string, userId?: string) {
         stack?: string | undefined;
       };
       errorEntry.error = err instanceof Error ? err.message : String(err);
-      if (err instanceof Error && err.stack) {
-        errorEntry.stack = err.stack;
+      if (err instanceof Error) {
+        // The error CLASS name is a bounded, vetted signal (e.g. 'MCPError',
+        // 'TypeError') safe to export to OTLP, unlike the raw message/stack which
+        // may embed untrusted upstream text. See telemetry/logs.ts redaction policy.
+        errorEntry.error_name = err.name;
+        if (err.stack) {
+          errorEntry.stack = err.stack;
+        }
       }
       logError(errorEntry);
     },
@@ -78,15 +108,36 @@ export function createRequestLogger(requestId: string, userId?: string) {
 
 export type RequestLogger = ReturnType<typeof createRequestLogger>;
 
+/**
+ * The same logger with `context` merged into every event's data. Lets a
+ * caller reuse a shared reader (whose events also serve as chat-health
+ * signals) while tagging its own traffic, e.g. `{ source: 'share_code' }`,
+ * without changing the events the chat path emits.
+ */
+export function withLogContext(
+  logger: RequestLogger,
+  context: Record<string, unknown>
+): RequestLogger {
+  return {
+    log: (event, data = {}) => logger.log(event, { ...data, ...context }),
+    info: (event, data = {}) => logger.info(event, { ...data, ...context }),
+    warn: (event, data = {}) => logger.warn(event, { ...data, ...context }),
+    error: (event, err, data = {}) => logger.error(event, err, { ...data, ...context }),
+  };
+}
+
 // ── Argument redaction utilities for safe logging ───────────────────────────
 // Used by MCP discovery, orchestrator, and code execution to log tool inputs
 // without exposing sensitive values on the happy path.
 //
 // Policy:
-//   - Start/success logs: summarized (keys + value types/lengths)
+//   - MCP tool call start/success logs: allow-listed diagnostic keys (language,
+//     reference, book, ...) shown verbatim, all other strings summarized, sensitive
+//     keys masked (`sanitizeArgsForLog`)
+//   - Other start/success logs: summarized (keys + value types/lengths)
 //   - Error logs: raw values with sensitive-key masking + string truncation
 
-const SENSITIVE_KEY_PATTERN =
+export const SENSITIVE_KEY_PATTERN =
   /token|secret|password|cookie|session|credential|auth|api.?key|private.?key/i;
 const MAX_ERROR_STRING_LENGTH = 1000;
 const ERROR_STRING_HEAD = 500;
@@ -125,9 +176,20 @@ function truncateString(value: string): string {
   );
 }
 
+/**
+ * Console-log key mask: the shared credential pattern plus phone numbers (WhatsApp /
+ * Signal ids). Kept separate from `SENSITIVE_KEY_PATTERN`, which also drives OTLP
+ * attribute redaction.
+ */
+const PHONE_KEY_PATTERN = /phone|msisdn/i;
+
+function isRedactedLogKey(key: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(key) || PHONE_KEY_PATTERN.test(key);
+}
+
 /** Redact a single key-value pair: mask sensitive keys, truncate strings, recurse objects. */
 function redactEntry(key: string, value: unknown): unknown {
-  if (SENSITIVE_KEY_PATTERN.test(key)) return '[REDACTED]';
+  if (isRedactedLogKey(key)) return '[REDACTED]';
   return redactArgsForError(value);
 }
 
@@ -145,6 +207,87 @@ export function redactArgsForError(args: unknown): unknown {
     result[key] = redactEntry(key, value);
   }
   return result;
+}
+
+/**
+ * Diagnostic MCP argument keys whose string values are safe to log verbatim.
+ * Compared after lowercasing and stripping `_`/`-`, so `startChapter`, `start_chapter`
+ * and `start-chapter` all match `startchapter`. Anything not listed here is
+ * summarized, because MCP schemas are dynamic and an ordinary-looking key (`query`,
+ * `text`, `payload`, `url`) can carry user content, PII, or a signed URL.
+ */
+const LOG_ARG_VALUE_ALLOWLIST = new Set([
+  'reference',
+  'references',
+  'language',
+  'languages',
+  'lang',
+  'languagecode',
+  'book',
+  'books',
+  'chapter',
+  'verse',
+  'startchapter',
+  'endchapter',
+  'startverse',
+  'endverse',
+  'testament',
+  'resource',
+  'resources',
+  'resourcetype',
+  'format',
+  'translation',
+  'version',
+  'org',
+  'organization',
+  'owner',
+]);
+const MAX_LOG_ARG_STRING_LENGTH = 100;
+const MAX_LOG_ARG_DEPTH = 6;
+
+function isAllowListedLogKey(key: string): boolean {
+  return LOG_ARG_VALUE_ALLOWLIST.has(key.toLowerCase().replace(/[_-]/g, ''));
+}
+
+function truncateLogArgString(value: string): string {
+  if (value.length <= MAX_LOG_ARG_STRING_LENGTH) return value;
+  return `${value.slice(0, MAX_LOG_ARG_STRING_LENGTH)} [truncated, ${value.length} chars]`;
+}
+
+function sanitizeLogArgPrimitive(value: unknown, allowed: boolean): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string')
+    return allowed ? truncateLogArgString(value) : `string(${value.length})`;
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'bigint') return allowed ? value.toString() : '[bigint]';
+  return `[${typeof value}]`;
+}
+
+function sanitizeLogArgValue(value: unknown, depth: number, allowed: boolean): unknown {
+  if (typeof value !== 'object' || value === null) return sanitizeLogArgPrimitive(value, allowed);
+  if (depth >= MAX_LOG_ARG_DEPTH) return '[max depth]';
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeLogArgValue(item, depth + 1, allowed));
+  }
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+      key,
+      isRedactedLogKey(key)
+        ? '[REDACTED]'
+        : sanitizeLogArgValue(entry, depth + 1, isAllowListedLogKey(key)),
+    ])
+  );
+}
+
+/**
+ * JSON-safe copy of MCP tool arguments for start/success logs. Fails closed: only
+ * string values under allow-listed diagnostic keys (`language`, `reference`, `book`,
+ * ...) are shown, truncated to 100 chars. Every other string is summarized as
+ * `string(N)`; numbers and booleans pass through as `summarizeArgs` already does;
+ * credential/phone keys are masked. Nested objects are walked key by key.
+ */
+export function sanitizeArgsForLog(args: unknown): unknown {
+  return sanitizeLogArgValue(args, 0, false);
 }
 
 /**

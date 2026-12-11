@@ -42,7 +42,7 @@ export function buildPdfPublicUrl(baseUrl: string, key: string): string {
 
 /**
  * Build the R2 key under which a PDF gets stored. Org/user-scoped + job-id
- * suffix mirrors the audio key shape (`audio/{org}/{user}/{uuid}.opus`) but
+ * suffix mirrors the audio key shape (`audio/{org}/{user}/{uuid}.{opus|aac}`) but
  * with the job_id from ptxprint-mcp standing in for the random UUID — we
  * already get a unique-per-payload identifier and re-using it makes
  * ptxprint-side and bt-servant-side logs trivially correlatable.
@@ -93,6 +93,9 @@ async function fetchPdfBytes(sourceUrl: string, logger: RequestLogger): Promise<
     throw new PdfMirrorError(`Network error fetching PDF from ${sourceUrl}`, 'fetch_failed');
   }
   if (!response.ok) {
+    // Best-effort body to enrich the error log immediately below. The HTTP error
+    // is always logged, so a failed .text() read degrades to a placeholder — not
+    // a silent swallow.
     const bodyPeek = await response.text().catch(() => '<unreadable>');
     logger.error('pdf_mirror_fetch_http_error', null, {
       source_url: sourceUrl,
