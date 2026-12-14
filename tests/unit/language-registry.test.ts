@@ -24,6 +24,8 @@ class TestKV {
   readonly store = new Map<string, string>();
   failGet = new Set<string>();
   failPut = new Set<string>();
+  /** key -> number of puts still allowed before every later put fails */
+  failPutAfter = new Map<string, number>();
 
   async get(key: string): Promise<unknown> {
     if (this.failGet.has(key)) throw new Error(`get ${key} failed`);
@@ -32,6 +34,11 @@ class TestKV {
   }
   async put(key: string, value: string): Promise<void> {
     if (this.failPut.has(key)) throw new Error(`put ${key} failed`);
+    const allowed = this.failPutAfter.get(key);
+    if (allowed !== undefined) {
+      if (allowed <= 0) throw new Error(`put ${key} failed`);
+      this.failPutAfter.set(key, allowed - 1);
+    }
     this.store.set(key, value);
   }
   async list(): Promise<{ keys: { name: string }[]; list_complete: true }> {
@@ -39,6 +46,10 @@ class TestKV {
   }
   asKV(): KVNamespace {
     return this as unknown as KVNamespace;
+  }
+  pending(): Record<string, { org: string; language: string }[]> {
+    const raw = this.store.get(LANGUAGE_REGISTRY_KV_KEY);
+    return raw ? (JSON.parse(raw).pending ?? {}) : {};
   }
   registry(): Record<string, { org: string; language: string; label?: string }> {
     const raw = this.store.get(LANGUAGE_REGISTRY_KV_KEY);
@@ -274,7 +285,7 @@ describe('transferRegistryKey: failures and resume', () => {
   it('resumes when pointing the registry fails (old owner still holds the key)', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
-    kv.failPut.add(LANGUAGE_REGISTRY_KV_KEY);
+    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 1); // intent ok, point fails
     const steps: string[] = [];
     await expect(
       transferRegistryKey({
@@ -286,34 +297,48 @@ describe('transferRegistryKey: failures and resume', () => {
         onStep: (s) => steps.push(s),
       })
     ).rejects.toThrow();
-    expect(steps).toEqual(['publish_target', 'point_registry']);
+    expect(steps).toEqual(['record_intent', 'publish_target', 'point_registry']);
     expect(kv.registry().arb?.org).toBe('jordan');
     expect(kv.languages('jordan').languages[0]?.published).toBe(true);
-    kv.failPut.clear();
+    kv.failPutAfter.clear();
     expect(await run('other', 'msa')).toMatchObject({ ok: true });
     expect(kv.registry().arb?.org).toBe('other');
     expect(kv.languages('jordan').languages[0]?.published).toBe(false);
   });
 });
 
-describe('transferRegistryKey: resume through transferred_from', () => {
+describe('transferRegistryKey: resume through pending', () => {
   const run = (toOrg: string, toLanguage: string) =>
     transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg, toLanguage, logger });
 
-  it('resumes through transferred_from when unpublishing the old copy fails', async () => {
+  it('resumes through pending when unpublishing the old copy fails, then clears it', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
     kv.failPut.add('jordan:languages');
     await expect(run('other', 'msa')).rejects.toThrow();
-    expect(kv.registry().arb).toMatchObject({
-      org: 'other',
-      transferred_from: [{ org: 'jordan', language: 'arabic' }],
-    });
+    expect(kv.registry().arb?.org).toBe('other');
+    expect(kv.pending().arb).toEqual(
+      expect.arrayContaining([{ org: 'jordan', language: 'arabic' }])
+    );
     kv.failPut.clear();
     expect(await run('other', 'msa')).toMatchObject({
       ok: true,
       previous: { org: 'jordan', language: 'arabic' },
     });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+    expect(kv.pending().arb).toBeUndefined();
+  });
+
+  it('a failed point, then a transfer to a different target, unpublishes the first target', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 1); // intent ok, point fails
+    await expect(run('other', 'msa')).rejects.toThrow();
+    expect(kv.languages('other').languages[0]?.published).toBe(true); // published, untracked by entries
+    kv.failPutAfter.clear();
+    kv.seed('third', arabic({ name: 'arb-t', published: false }));
+    expect(await run('third', 'arb-t')).toMatchObject({ ok: true });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
     expect(kv.languages('jordan').languages[0]?.published).toBe(false);
   });
 
@@ -349,14 +374,24 @@ describe('pending transfer cleanup survives saves and later transfers', () => {
     kv.failPut.clear();
   }
 
-  it('a label edit on the new owner keeps transferred_from, so a re-run still cleans up', async () => {
+  it('a label edit on the new owner keeps pending, so a re-run still cleans up', async () => {
     await failedCleanupAtoB();
     await save('other', arabic({ name: 'msa', label: 'MSA' }));
-    expect(kv.registry().arb).toMatchObject({
-      label: 'MSA',
-      transferred_from: [{ org: 'jordan', language: 'arabic' }],
-    });
+    expect(kv.registry().arb?.label).toBe('MSA');
+    expect(kv.pending().arb).toBeDefined();
     await run('other', 'msa');
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+  });
+
+  it('unpublishing the new owner (releasing the key) keeps pending', async () => {
+    await failedCleanupAtoB();
+    await save('other', arabic({ name: 'msa', published: false }));
+    expect(kv.registry().arb).toBeUndefined();
+    expect(kv.pending().arb).toEqual(
+      expect.arrayContaining([{ org: 'jordan', language: 'arabic' }])
+    );
+    kv.seed('third', arabic({ name: 'arb-t', published: false }));
+    await run('third', 'arb-t');
     expect(kv.languages('jordan').languages[0]?.published).toBe(false);
   });
 
@@ -388,15 +423,15 @@ describe('claim freshness on publish', () => {
     expect(updated).toBeGreaterThan(old.getTime());
   });
 
-  it('rejects entries with a bad updatedAt, variant or transferred_from', async () => {
+  it('rejects entries with a bad updatedAt or variant, and a bad pending list', async () => {
     const entry = { org: 'x', language: 'y', code: 'arb', updatedAt: new Date().toISOString() };
     for (const bad of [
-      { ...entry, updatedAt: 'never' },
-      { ...entry, variant: 'xyz' },
-      { ...entry, transferred_from: { org: 'x' } },
-      { ...entry, transferred_from: [{ org: 'x' }] },
+      { version: 1, entries: { arb: { ...entry, updatedAt: 'never' } } },
+      { version: 1, entries: { arb: { ...entry, variant: 'xyz' } } },
+      { version: 1, entries: {}, pending: { arb: { org: 'x' } } },
+      { version: 1, entries: {}, pending: { arb: [{ org: 'x' }] } },
     ]) {
-      kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify({ version: 1, entries: { arb: bad } }));
+      kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(bad));
       await expect(save('jordan', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
     }
   });

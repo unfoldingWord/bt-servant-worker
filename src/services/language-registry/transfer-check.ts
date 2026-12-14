@@ -29,7 +29,8 @@ export function isRegistryKey(key: string): boolean {
   return variant === undefined || isLanguageVariant(variant);
 }
 
-export type TransferStep = 'publish_target' | 'unpublish_previous' | 'point_registry';
+export type TransferStep =
+  'record_intent' | 'publish_target' | 'point_registry' | 'unpublish_previous';
 
 export type TransferOutcome =
   | { ok: true; entry: RegistryEntry; previous: { org: string; language: string } | null }
@@ -71,12 +72,15 @@ const isTarget = (o: RegistryOwner, input: TransferInput) =>
   o.org === input.toOrg && o.language === input.toLanguage;
 
 /**
- * The copies to unpublish: cleanup left by earlier transfers, plus the current
- * owner when it is not the target. Deduplicated; never the target itself.
+ * The copies to unpublish: every copy earlier unfinished transfers touched,
+ * plus the current owner. Deduplicated; never the target itself.
  */
-function pendingOwners(entry: RegistryEntry | undefined, input: TransferInput): RegistryOwner[] {
-  if (!entry) return [];
-  const all = [...(entry.transferred_from ?? []), { org: entry.org, language: entry.language }];
+function pendingOwners(registry: LanguageRegistry, input: TransferInput): RegistryOwner[] {
+  const entry = registry.entries.get(input.key);
+  const all = [
+    ...(registry.pending.get(input.key) ?? []),
+    ...(entry ? [{ org: entry.org, language: entry.language }] : []),
+  ];
   const seen = new Set<string>();
   return all.filter((o) => {
     const id = `${o.org}\n${o.language}`;
@@ -108,7 +112,7 @@ async function readTransferState(input: TransferInput): Promise<TransferState | 
     return { ok: false, status: 400, error: `Language '${input.toLanguage}' does not have code ${input.key}; set its code first` };
   }
   const registry = await readRegistryStrict(input.kv);
-  const pending = pendingOwners(registry.entries.get(input.key), input);
+  const pending = pendingOwners(registry, input);
   const lists = await readPendingLists(input, pending, toList);
   return { toList, target, registry, previous: pending.at(-1) ?? null, pending, lists };
 }
@@ -130,25 +134,52 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
 
 /**
  * Move `key` to `toOrg`'s `toLanguage`. Every read happens before any write.
- * Then: publish the target, point the registry at it (recording the copies
- * still to unpublish in `transferred_from`), and unpublish those copies.
+ * Then:
+ * 1. record the intent: the target and every copy to unpublish go into the
+ *    registry's `pending` list for the key, BEFORE anything is published;
+ * 2. publish the target;
+ * 3. point the registry at it;
+ * 4. unpublish every pending copy except the target;
+ * 5. clear `pending` (best effort; a leftover list only repeats no-op work).
  *
  * The registry always names a published language, so no step leaves a stale
- * entry for a normal publish to take over. Idempotent: a re-run finds the
- * copies left to unpublish in `transferred_from`, which ordinary saves keep
- * and later transfers add to, so running it again after a failure finishes
- * the job.
+ * entry for a normal publish to take over. Idempotent: a re-run, to the same
+ * target or another, finds every copy an unfinished transfer touched in
+ * `pending`, which ordinary saves, unpublishes and deletes never touch.
  */
 export async function transferRegistryKey(input: TransferInput): Promise<TransferOutcome> {
   const state = await readTransferState(input);
   if ('ok' in state) return state;
+  await recordIntent(input, state);
   await publishTarget(input, state);
   const entry = await pointRegistry(input, state);
   await unpublishPending(input, state);
+  await clearPending(input, state);
   const { previous } = state;
   // prettier-ignore
   input.logger.log('language_registry_transferred', { key: input.key, to_org: input.toOrg, to_language: input.toLanguage, from_org: previous?.org ?? null, from_language: previous?.language ?? null, pending_count: state.pending.length });
   return { ok: true, entry, previous };
+}
+
+/** Step 1: the target and every copy to unpublish, written before any publish. */
+async function recordIntent(input: TransferInput, state: TransferState): Promise<void> {
+  input.onStep?.('record_intent');
+  const target = { org: input.toOrg, language: input.toLanguage };
+  state.registry.pending.set(input.key, [...state.pending, target]);
+  await writeRegistry(input.kv, state.registry);
+}
+
+/** Step 5: drop the finished cleanup list. A failure is logged and harmless. */
+async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
+  state.registry.pending.delete(input.key);
+  try {
+    await writeRegistry(input.kv, state.registry);
+  } catch (error) {
+    input.logger.warn('language_registry_pending_clear_failed', {
+      key: input.key,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /** Publish the target if it is still a draft. */
@@ -160,11 +191,11 @@ async function publishTarget(input: TransferInput, state: TransferState): Promis
 }
 
 /**
- * Point the key at the target. Always rewritten, so `updatedAt` is fresh (the
- * claim grace covers the target's publish) and the pending list is current.
+ * Point the key at the target. Always rewritten, so `updatedAt` is fresh and
+ * the claim grace covers the target's publish.
  */
 async function pointRegistry(input: TransferInput, state: TransferState): Promise<RegistryEntry> {
-  const entry = entryFor(input.toOrg, state.target, input.now ?? new Date(), state.pending);
+  const entry = entryFor(input.toOrg, state.target, input.now ?? new Date());
   input.onStep?.('point_registry');
   state.registry.entries.set(input.key, entry);
   await writeRegistry(input.kv, state.registry);

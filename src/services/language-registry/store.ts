@@ -26,12 +26,6 @@ export interface RegistryEntry {
   /** Copied from the language, for display and (later) `@name` lists */
   label?: string;
   updatedAt: string;
-  /**
-   * Set by a transfer: copies the key was taken from that must end up
-   * unpublished. Kept through ordinary saves and added to by later transfers,
-   * so a failed cleanup is always finished by the next transfer run.
-   */
-  transferred_from?: RegistryOwner[];
 }
 
 export interface RegistryOwner {
@@ -39,14 +33,23 @@ export interface RegistryOwner {
   language: string;
 }
 
-/** In memory, entries are a Map; on disk, a plain object. */
+/** In memory, Maps; on disk, plain objects. */
 export interface LanguageRegistry {
   entries: Map<string, RegistryEntry>;
+  /**
+   * Unfinished transfer cleanup per key: every copy a transfer touched, which
+   * a later transfer of that key must leave unpublished (except its target).
+   * Kept apart from `entries`, so a save, unpublish or delete of the owner
+   * never drops it. A transfer writes it BEFORE publishing its target and
+   * clears it once every copy is unpublished.
+   */
+  pending: Map<string, RegistryOwner[]>;
 }
 
 interface StoredRegistry {
   version: 1;
   entries: Record<string, RegistryEntry>;
+  pending?: Record<string, RegistryOwner[]>;
 }
 
 /** A read the write path cannot safely continue without. */
@@ -83,8 +86,8 @@ function isOwner(value: unknown): value is RegistryOwner {
   );
 }
 
-function isValidTransferredFrom(value: unknown): boolean {
-  return value === undefined || (Array.isArray(value) && value.every(isOwner));
+function isOwnerList(value: unknown): value is RegistryOwner[] {
+  return Array.isArray(value) && value.every(isOwner);
 }
 
 /** The identity and timestamp fields of an entry, checked against its key. */
@@ -97,28 +100,40 @@ function hasValidIdentity(key: string, value: Record<string, unknown>): boolean 
 
 /** An entry with its ownership fields, stored under the key its identity gives. */
 function isValidEntry(key: string, value: unknown): value is RegistryEntry {
-  if (!isOwner(value)) return false;
-  const entry = value as unknown as Record<string, unknown>;
-  return hasValidIdentity(key, entry) && isValidTransferredFrom(entry.transferred_from);
+  return isOwner(value) && hasValidIdentity(key, value as unknown as Record<string, unknown>);
+}
+
+function isValidPending(value: unknown): boolean {
+  if (value === undefined) return true;
+  return isPlainObject(value) && Object.values(value).every(isOwnerList);
 }
 
 function isStoredRegistry(value: unknown): value is StoredRegistry {
   if (!isPlainObject(value) || value.version !== 1 || !isPlainObject(value.entries)) return false;
-  return Object.entries(value.entries).every(([key, entry]) => isValidEntry(key, entry));
+  const entriesOk = Object.entries(value.entries).every(([key, e]) => isValidEntry(key, e));
+  return entriesOk && isValidPending(value.pending);
 }
 
 /** The registry, or an empty one when the key does not exist yet. */
 export async function readRegistryStrict(kv: KVNamespace): Promise<LanguageRegistry> {
   const raw = await readJsonStrict(kv, LANGUAGE_REGISTRY_KV_KEY);
-  if (raw === null) return { entries: new Map() };
+  if (raw === null) return { entries: new Map(), pending: new Map() };
   if (!isStoredRegistry(raw)) {
     throw new RegistryUnavailableError('Language registry is malformed', 'unexpected shape');
   }
-  return { entries: new Map(Object.entries(raw.entries)) };
+  return {
+    entries: new Map(Object.entries(raw.entries)),
+    pending: new Map(Object.entries(raw.pending ?? {})),
+  };
 }
 
 export async function writeRegistry(kv: KVNamespace, registry: LanguageRegistry): Promise<void> {
-  const stored: StoredRegistry = { version: 1, entries: Object.fromEntries(registry.entries) };
+  const pending = [...registry.pending].filter(([, owners]) => owners.length > 0);
+  const stored: StoredRegistry = {
+    version: 1,
+    entries: Object.fromEntries(registry.entries),
+    ...(pending.length > 0 ? { pending: Object.fromEntries(pending) } : {}),
+  };
   await kv.put(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(stored));
 }
 
@@ -169,17 +184,8 @@ export function entryIsFresh(entry: RegistryEntry, now: Date): boolean {
   return Number.isFinite(written) && now.getTime() - written < CLAIM_GRACE_MS;
 }
 
-/**
- * The entry recording that `org`'s `language` holds its key. Pending
- * transfer cleanup (`transferred_from`) is carried over, minus the new owner.
- */
-export function entryFor(
-  org: string,
-  language: Language,
-  now: Date,
-  pending: RegistryOwner[] = []
-): RegistryEntry {
-  const transferredFrom = pending.filter((o) => !(o.org === org && o.language === language.name));
+/** The entry recording that `org`'s `language` holds its key. */
+export function entryFor(org: string, language: Language, now: Date): RegistryEntry {
   return {
     org,
     language: language.name,
@@ -187,7 +193,6 @@ export function entryFor(
     ...(language.variant ? { variant: language.variant } : {}),
     ...(language.label ? { label: language.label } : {}),
     updatedAt: now.toISOString(),
-    ...(transferredFrom.length > 0 ? { transferred_from: transferredFrom } : {}),
   };
 }
 

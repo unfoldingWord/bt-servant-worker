@@ -135,7 +135,7 @@ async function claimKey(
   if (entryCurrent(entry, input, key)) return { claimed: false };
   const wasOurs = pointsAt(entry, input.org, input.after.name);
   const now = input.now ?? new Date();
-  registry.entries.set(key, entryFor(input.org, input.after, now, entry?.transferred_from));
+  registry.entries.set(key, entryFor(input.org, input.after, now));
   await writeRegistry(input.kv, registry);
   return { claimed: !wasOurs };
 }
