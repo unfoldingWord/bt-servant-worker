@@ -501,6 +501,25 @@ describe('checkRegistry', () => {
   });
 });
 
+describe('checkRegistry: unfinished transfers', () => {
+  it('reports pending cleanup even when nothing else looks wrong', async () => {
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPut.add('other:languages'); // intent recorded, target publish fails
+    await expect(
+      transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg: 'other', toLanguage: 'msa', logger })
+    ).rejects.toThrow();
+    kv.failPut.clear();
+    const { problems } = await checkRegistry(kv.asKV());
+    expect(problems).toEqual([
+      {
+        problem: 'unfinished_transfer',
+        key: 'arb',
+        owners: [{ org: 'other', language: 'msa' }],
+      },
+    ]);
+  });
+});
+
 describe('isRegistryKey', () => {
   it('accepts codes and code-dcv only', () => {
     expect(isRegistryKey('arb')).toBe(true);

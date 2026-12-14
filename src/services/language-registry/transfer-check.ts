@@ -214,7 +214,9 @@ export type RegistryProblem =
       language: string;
       registry_org: string;
       registry_language: string;
-    };
+    }
+  /** A transfer left cleanup undone; it blocks other publishes of the key until re-run. */
+  | { problem: 'unfinished_transfer'; key: string; owners: RegistryOwner[] };
 
 /** Every org that has a `${org}:languages` key. One admin-only scan. */
 async function listLanguageOrgs(kv: KVNamespace): Promise<string[]> {
@@ -277,6 +279,9 @@ export async function checkRegistry(
     if (!held.get(entry.org)?.has(`${entry.language}\n${key}`)) {
       problems.push({ problem: 'stale_entry', key, org: entry.org, language: entry.language });
     }
+  }
+  for (const [key, owners] of registry.pending) {
+    if (owners.length > 0) problems.push({ problem: 'unfinished_transfer', key, owners });
   }
   return { problems, scannedOrgs: orgs.length };
 }
