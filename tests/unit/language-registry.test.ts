@@ -307,7 +307,7 @@ describe('transferRegistryKey: resume through transferred_from', () => {
     await expect(run('other', 'msa')).rejects.toThrow();
     expect(kv.registry().arb).toMatchObject({
       org: 'other',
-      transferred_from: { org: 'jordan', language: 'arabic' },
+      transferred_from: [{ org: 'jordan', language: 'arabic' }],
     });
     kv.failPut.clear();
     expect(await run('other', 'msa')).toMatchObject({
@@ -334,6 +334,71 @@ describe('transferRegistryKey: resume through transferred_from', () => {
   it('claims a key nobody holds', async () => {
     kv.seed('other', arabic({ name: 'msa', published: false }));
     expect(await run('other', 'msa')).toMatchObject({ ok: true, previous: null });
+  });
+});
+
+describe('pending transfer cleanup survives saves and later transfers', () => {
+  const run = (toOrg: string, toLanguage: string) =>
+    transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg, toLanguage, logger });
+
+  async function failedCleanupAtoB() {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPut.add('jordan:languages');
+    await expect(run('other', 'msa')).rejects.toThrow();
+    kv.failPut.clear();
+  }
+
+  it('a label edit on the new owner keeps transferred_from, so a re-run still cleans up', async () => {
+    await failedCleanupAtoB();
+    await save('other', arabic({ name: 'msa', label: 'MSA' }));
+    expect(kv.registry().arb).toMatchObject({
+      label: 'MSA',
+      transferred_from: [{ org: 'jordan', language: 'arabic' }],
+    });
+    await run('other', 'msa');
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+  });
+
+  it('a second transfer unpublishes both earlier owners', async () => {
+    await failedCleanupAtoB();
+    kv.seed('third', arabic({ name: 'arb-t', published: false }));
+    await run('third', 'arb-t');
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'third', language: 'arb-t' });
+  });
+
+  it('transferring back never unpublishes the target', async () => {
+    await failedCleanupAtoB();
+    expect(await run('jordan', 'arabic')).toMatchObject({ ok: true });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+  });
+});
+
+describe('claim freshness on publish', () => {
+  it('republishing against an old claim of its own refreshes updatedAt', async () => {
+    const old = new Date(Date.now() - 10 * 60 * 1000);
+    await save('jordan', arabic(), old);
+    // Left over: the registry still names it, but the list shows a draft.
+    kv.seed('jordan', arabic({ published: false }));
+    await save('jordan', arabic());
+    const updated = Date.parse((kv.registry().arb as { updatedAt: string }).updatedAt);
+    expect(updated).toBeGreaterThan(old.getTime());
+  });
+
+  it('rejects entries with a bad updatedAt, variant or transferred_from', async () => {
+    const entry = { org: 'x', language: 'y', code: 'arb', updatedAt: new Date().toISOString() };
+    for (const bad of [
+      { ...entry, updatedAt: 'never' },
+      { ...entry, variant: 'xyz' },
+      { ...entry, transferred_from: { org: 'x' } },
+      { ...entry, transferred_from: [{ org: 'x' }] },
+    ]) {
+      kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify({ version: 1, entries: { arb: bad } }));
+      await expect(save('jordan', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
+    }
   });
 });
 

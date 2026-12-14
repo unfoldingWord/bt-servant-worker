@@ -109,8 +109,14 @@ async function findConflict(
   return null;
 }
 
-/** True when the stored entry already says exactly what this save would write. */
-function entryCurrent(entry: RegistryEntry | undefined, input: SaveInput): boolean {
+/**
+ * True when the stored entry already says exactly what this save would write.
+ * A publish (the language did not hold the key before this save) always
+ * rewrites, so the claim's `updatedAt` is fresh and the grace period covers
+ * the list write that follows.
+ */
+function entryCurrent(entry: RegistryEntry | undefined, input: SaveInput, key: string): boolean {
+  if (heldKey(input.before) !== key) return false;
   return pointsAt(entry, input.org, input.after.name) && entry?.label === input.after.label;
 }
 
@@ -126,9 +132,10 @@ async function claimKey(
   const entry = registry.entries.get(key);
   const conflict = await findConflict(input, key, entry);
   if (conflict) return { conflict };
-  if (entryCurrent(entry, input)) return { claimed: false };
+  if (entryCurrent(entry, input, key)) return { claimed: false };
   const wasOurs = pointsAt(entry, input.org, input.after.name);
-  registry.entries.set(key, entryFor(input.org, input.after, input.now ?? new Date()));
+  const now = input.now ?? new Date();
+  registry.entries.set(key, entryFor(input.org, input.after, now, entry?.transferred_from));
   await writeRegistry(input.kv, registry);
   return { claimed: !wasOurs };
 }

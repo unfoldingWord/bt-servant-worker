@@ -26,8 +26,17 @@ export interface RegistryEntry {
   /** Copied from the language, for display and (later) `@name` lists */
   label?: string;
   updatedAt: string;
-  /** Set by a transfer: the copy it takes the key from, so a re-run can finish. */
-  transferred_from?: { org: string; language: string };
+  /**
+   * Set by a transfer: copies the key was taken from that must end up
+   * unpublished. Kept through ordinary saves and added to by later transfers,
+   * so a failed cleanup is always finished by the next transfer run.
+   */
+  transferred_from?: RegistryOwner[];
+}
+
+export interface RegistryOwner {
+  org: string;
+  language: string;
 }
 
 /** In memory, entries are a Map; on disk, a plain object. */
@@ -68,14 +77,29 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isOwner(value: unknown): value is RegistryOwner {
+  return (
+    isPlainObject(value) && typeof value.org === 'string' && typeof value.language === 'string'
+  );
+}
+
+function isValidTransferredFrom(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(isOwner));
+}
+
+/** The identity and timestamp fields of an entry, checked against its key. */
+function hasValidIdentity(key: string, value: Record<string, unknown>): boolean {
+  const { code, variant, updatedAt } = value;
+  if (typeof code !== 'string' || (variant !== undefined && variant !== 'dcv')) return false;
+  if (typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt))) return false;
+  return languageRegistryKey({ code, ...(variant === 'dcv' ? { variant } : {}) }) === key;
+}
+
 /** An entry with its ownership fields, stored under the key its identity gives. */
 function isValidEntry(key: string, value: unknown): value is RegistryEntry {
-  if (!isPlainObject(value)) return false;
-  const { org, language, code, variant } = value;
-  if (typeof org !== 'string' || typeof language !== 'string' || typeof code !== 'string') {
-    return false;
-  }
-  return languageRegistryKey({ code, ...(variant === 'dcv' ? { variant } : {}) }) === key;
+  if (!isOwner(value)) return false;
+  const entry = value as unknown as Record<string, unknown>;
+  return hasValidIdentity(key, entry) && isValidTransferredFrom(entry.transferred_from);
 }
 
 function isStoredRegistry(value: unknown): value is StoredRegistry {
@@ -145,8 +169,17 @@ export function entryIsFresh(entry: RegistryEntry, now: Date): boolean {
   return Number.isFinite(written) && now.getTime() - written < CLAIM_GRACE_MS;
 }
 
-/** The entry recording that `org`'s `language` holds its key. */
-export function entryFor(org: string, language: Language, now: Date): RegistryEntry {
+/**
+ * The entry recording that `org`'s `language` holds its key. Pending
+ * transfer cleanup (`transferred_from`) is carried over, minus the new owner.
+ */
+export function entryFor(
+  org: string,
+  language: Language,
+  now: Date,
+  pending: RegistryOwner[] = []
+): RegistryEntry {
+  const transferredFrom = pending.filter((o) => !(o.org === org && o.language === language.name));
   return {
     org,
     language: language.name,
@@ -154,6 +187,7 @@ export function entryFor(org: string, language: Language, now: Date): RegistryEn
     ...(language.variant ? { variant: language.variant } : {}),
     ...(language.label ? { label: language.label } : {}),
     updatedAt: now.toISOString(),
+    ...(transferredFrom.length > 0 ? { transferred_from: transferredFrom } : {}),
   };
 }
 
