@@ -69,13 +69,21 @@ beforeEach(() => {
 });
 
 /** Apply a save of `after` to `org`, the way the PUT route does. */
-async function save(org: string, after: Language) {
+async function save(org: string, after: Language, now?: Date) {
   const orgLanguages = kv.languages(org);
   const idx = orgLanguages.languages.findIndex((l) => l.name === after.name);
   const before = idx >= 0 ? orgLanguages.languages[idx] : undefined;
   if (idx >= 0) orgLanguages.languages.splice(idx, 1, after);
   else orgLanguages.languages.push(after);
-  return persistLanguageSave({ kv: kv.asKV(), org, orgLanguages, before, after, logger });
+  return persistLanguageSave({
+    kv: kv.asKV(),
+    org,
+    orgLanguages,
+    before,
+    after,
+    logger,
+    ...(now ? { now } : {}),
+  });
 }
 
 describe('persistLanguageSave: registry writes', () => {
@@ -158,16 +166,26 @@ describe('persistLanguageSave: the publish block (409)', () => {
     expect(await save('other', arabic({ published: false }))).toEqual({ ok: true });
   });
 
-  it('takes over a stale claim and logs it', async () => {
+  it('takes over a stale claim once the grace period has passed, and logs it', async () => {
     await save('jordan', arabic());
     // The owner's copy was unpublished without the registry hearing about it.
     kv.seed('jordan', arabic({ published: false }));
-    expect(await save('other', arabic())).toEqual({ ok: true });
+    const later = new Date(Date.now() + 3 * 60 * 1000);
+    expect(await save('other', arabic(), later)).toEqual({ ok: true });
     expect(kv.registry().arb?.org).toBe('other');
     expect(logger.warn).toHaveBeenCalledWith(
       'language_registry_stale_claim',
       expect.objectContaining({ key: 'arb', stale_org: 'jordan' })
     );
+  });
+
+  it('a fresh claim blocks even when the owner list does not show it yet', async () => {
+    await save('jordan', arabic());
+    // The owner's list write is in flight, or KV has not propagated it here.
+    kv.seed('jordan', arabic({ published: false }));
+    const result = await save('other', arabic());
+    expect(result.ok).toBe(false);
+    expect(kv.registry().arb?.org).toBe('jordan');
   });
 });
 
@@ -184,8 +202,21 @@ describe('persistLanguageSave: failures', () => {
   });
 
   it('a malformed registry is an error, not an empty registry', async () => {
-    kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify({ nope: true }));
-    await expect(save('jordan', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
+    for (const bad of [
+      { nope: true },
+      { version: 1, entries: [] },
+      { version: 1, entries: { arb: { org: 'x' } } },
+      { version: 1, entries: { apc: { org: 'x', language: 'y', code: 'arb' } } },
+    ]) {
+      kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(bad));
+      await expect(save('jordan', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
+    }
+  });
+
+  it('a malformed language list is an error', async () => {
+    await save('jordan', arabic());
+    kv.store.set('jordan:languages', JSON.stringify({ languages: [{ document: 'no name' }] }));
+    await expect(save('other', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
   });
 
   it("an unreadable owner's list is an error (cannot tell live from stale)", async () => {
@@ -234,8 +265,13 @@ describe('transferRegistryKey', () => {
     expect(kv.languages('jordan').languages[0]).toMatchObject({ name: 'arabic', published: false });
     expect(kv.registry().arb).toMatchObject({ org: 'other', language: 'msa' });
   });
+});
 
-  it('resumes after a failure part-way', async () => {
+describe('transferRegistryKey: failures and resume', () => {
+  const run = (toOrg: string, toLanguage: string) =>
+    transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg, toLanguage, logger });
+
+  it('resumes when pointing the registry fails (old owner still holds the key)', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
     kv.failPut.add(LANGUAGE_REGISTRY_KV_KEY);
@@ -250,11 +286,43 @@ describe('transferRegistryKey', () => {
         onStep: (s) => steps.push(s),
       })
     ).rejects.toThrow();
-    expect(steps).toEqual(['publish_target', 'unpublish_previous', 'point_registry']);
-    expect(kv.registry().arb?.org).toBe('jordan'); // still names the old owner
+    expect(steps).toEqual(['publish_target', 'point_registry']);
+    expect(kv.registry().arb?.org).toBe('jordan');
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
     kv.failPut.clear();
     expect(await run('other', 'msa')).toMatchObject({ ok: true });
     expect(kv.registry().arb?.org).toBe('other');
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+  });
+});
+
+describe('transferRegistryKey: resume through transferred_from', () => {
+  const run = (toOrg: string, toLanguage: string) =>
+    transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg, toLanguage, logger });
+
+  it('resumes through transferred_from when unpublishing the old copy fails', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPut.add('jordan:languages');
+    await expect(run('other', 'msa')).rejects.toThrow();
+    expect(kv.registry().arb).toMatchObject({
+      org: 'other',
+      transferred_from: { org: 'jordan', language: 'arabic' },
+    });
+    kv.failPut.clear();
+    expect(await run('other', 'msa')).toMatchObject({
+      ok: true,
+      previous: { org: 'jordan', language: 'arabic' },
+    });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+  });
+
+  it('does every read before any write', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failGet.add('jordan:languages');
+    await expect(run('other', 'msa')).rejects.toBeInstanceOf(RegistryUnavailableError);
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
   });
 
   it('refuses a target without that code, or a missing target', async () => {

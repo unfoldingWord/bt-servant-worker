@@ -22,6 +22,7 @@ import type { RequestLogger } from '../../utils/logger.js';
 import { languageCodeName } from '../../utils/language-codes.js';
 import {
   entryFor,
+  entryIsFresh,
   entryIsLive,
   heldKey,
   LanguageRegistry,
@@ -66,6 +67,12 @@ function conflictFor(key: string, owner: { org: string; language: Language }): C
   };
 }
 
+/** The owner's language as the 409 names it (from the registry when the list lags). */
+function shownOwner(entry: RegistryEntry, owner: OrgLanguages): Language {
+  const label = entry.label ?? owner.languages.find((l) => l.name === entry.language)?.label;
+  return { name: entry.language, document: '', code: entry.code, ...(label ? { label } : {}) };
+}
+
 /** Another language in the SAME org that already holds `key`. */
 function sameOrgHolder(input: SaveInput, key: string): Language | undefined {
   return input.orgLanguages.languages.find(
@@ -89,9 +96,8 @@ async function findConflict(
     entry.org === input.org
       ? input.orgLanguages
       : await readOrgLanguagesStrict(input.kv, entry.org);
-  const ownerLanguage = owner.languages.find((l) => l.name === entry.language);
-  if (ownerLanguage && entryIsLive(key, entry, owner)) {
-    return conflictFor(key, { org: entry.org, language: ownerLanguage });
+  if (entryIsLive(key, entry, owner) || entryIsFresh(entry, input.now ?? new Date())) {
+    return conflictFor(key, { org: entry.org, language: shownOwner(entry, owner) });
   }
   input.logger.warn('language_registry_stale_claim', {
     key,

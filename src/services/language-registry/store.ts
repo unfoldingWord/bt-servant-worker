@@ -26,6 +26,8 @@ export interface RegistryEntry {
   /** Copied from the language, for display and (later) `@name` lists */
   label?: string;
   updatedAt: string;
+  /** Set by a transfer: the copy it takes the key from, so a re-run can finish. */
+  transferred_from?: { org: string; language: string };
 }
 
 /** In memory, entries are a Map; on disk, a plain object. */
@@ -62,10 +64,23 @@ async function readJsonStrict(kv: KVNamespace, key: string): Promise<unknown> {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** An entry with its ownership fields, stored under the key its identity gives. */
+function isValidEntry(key: string, value: unknown): value is RegistryEntry {
+  if (!isPlainObject(value)) return false;
+  const { org, language, code, variant } = value;
+  if (typeof org !== 'string' || typeof language !== 'string' || typeof code !== 'string') {
+    return false;
+  }
+  return languageRegistryKey({ code, ...(variant === 'dcv' ? { variant } : {}) }) === key;
+}
+
 function isStoredRegistry(value: unknown): value is StoredRegistry {
-  if (typeof value !== 'object' || value === null) return false;
-  const v = value as Partial<StoredRegistry>;
-  return v.version === 1 && typeof v.entries === 'object' && v.entries !== null;
+  if (!isPlainObject(value) || value.version !== 1 || !isPlainObject(value.entries)) return false;
+  return Object.entries(value.entries).every(([key, entry]) => isValidEntry(key, entry));
 }
 
 /** The registry, or an empty one when the key does not exist yet. */
@@ -88,7 +103,10 @@ export async function readOrgLanguagesStrict(kv: KVNamespace, org: string): Prom
   const raw = await readJsonStrict(kv, `${org}:languages`);
   if (raw === null) return { languages: [] };
   const value = raw as Partial<OrgLanguages>;
-  if (!Array.isArray(value.languages)) {
+  const valid =
+    Array.isArray(value.languages) &&
+    value.languages.every((l) => isPlainObject(l) && typeof l.name === 'string');
+  if (!valid) {
     throw new RegistryUnavailableError(`Languages of ${org} are malformed`, 'unexpected shape');
   }
   return raw as OrgLanguages;
@@ -108,10 +126,23 @@ export function heldKey(language: Language | undefined): string | null {
   return languageRegistryKey(language);
 }
 
+/**
+ * A claim younger than this is treated as live whatever the owner's list
+ * says: its publish may still be writing that list, or KV (eventually
+ * consistent, about 60 s) may not show it here yet.
+ */
+export const CLAIM_GRACE_MS = 2 * 60 * 1000;
+
 /** True when `entry` still names a published language that holds `key`. */
 export function entryIsLive(key: string, entry: RegistryEntry, owner: OrgLanguages): boolean {
   const language = owner.languages.find((l) => l.name === entry.language);
   return heldKey(language) === key;
+}
+
+/** True when `entry` was written within the grace period. */
+export function entryIsFresh(entry: RegistryEntry, now: Date): boolean {
+  const written = Date.parse(entry.updatedAt);
+  return Number.isFinite(written) && now.getTime() - written < CLAIM_GRACE_MS;
 }
 
 /** The entry recording that `org`'s `language` holds its key. */

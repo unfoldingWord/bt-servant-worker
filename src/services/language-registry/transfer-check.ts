@@ -8,10 +8,11 @@
 import type { RequestLogger } from '../../utils/logger.js';
 import { isIndividualLanguageCode, isLanguageVariant } from '../../utils/language-codes.js';
 import { languageRegistryKey } from '../../types/languages.js';
+import type { Language, OrgLanguages } from '../../types/languages.js';
 import {
   entryFor,
-  entryIsLive,
   heldKey,
+  LanguageRegistry,
   pointsAt,
   readOrgLanguagesStrict,
   readRegistryStrict,
@@ -44,76 +45,107 @@ interface TransferInput {
   now?: Date;
 }
 
-/** Step 1: publish the target if it is still a draft. */
-async function publishTarget(input: TransferInput): Promise<TransferOutcome | null> {
-  const orgLanguages = await readOrgLanguagesStrict(input.kv, input.toOrg);
-  const target = orgLanguages.languages.find((l) => l.name === input.toLanguage);
-  if (!target) {
-    return {
-      ok: false,
-      status: 404,
-      error: `Language '${input.toLanguage}' not found in ${input.toOrg}`,
-    };
-  }
-  if (languageRegistryKey(target) !== input.key) {
-    return {
-      ok: false,
-      status: 400,
-      error: `Language '${input.toLanguage}' does not have code ${input.key}; set its code first`,
-    };
-  }
-  if (target.published !== true) {
-    input.onStep?.('publish_target');
-    target.published = true;
-    await writeOrgLanguages(input.kv, input.toOrg, orgLanguages);
-  }
-  return null;
+interface Owner {
+  org: string;
+  language: string;
 }
 
-/** Step 2: unpublish the previous owner's copy, which stays as a draft. */
-async function unpublishPrevious(input: TransferInput, entry: RegistryEntry): Promise<void> {
-  const owner = await readOrgLanguagesStrict(input.kv, entry.org);
-  if (!entryIsLive(input.key, entry, owner)) return;
-  const previous = owner.languages.find((l) => l.name === entry.language)!;
+/** Everything a transfer needs, read BEFORE any write. */
+interface TransferState {
+  toList: OrgLanguages;
+  target: Language;
+  registry: LanguageRegistry;
+  /** The copy to unpublish: the current owner, or `transferred_from` on a re-run. */
+  previous: Owner | null;
+  previousList: OrgLanguages | null;
+}
+
+function notFound(input: TransferInput): TransferOutcome {
+  return {
+    ok: false,
+    status: 404,
+    error: `Language '${input.toLanguage}' not found in ${input.toOrg}`,
+  };
+}
+
+/** Who the transfer takes the key from. A re-run finds them in `transferred_from`. */
+function previousOwner(entry: RegistryEntry | undefined, input: TransferInput): Owner | null {
+  if (!entry) return null;
+  if (pointsAt(entry, input.toOrg, input.toLanguage)) return entry.transferred_from ?? null;
+  return { org: entry.org, language: entry.language };
+}
+
+async function readTransferState(input: TransferInput): Promise<TransferState | TransferOutcome> {
+  const toList = await readOrgLanguagesStrict(input.kv, input.toOrg);
+  const target = toList.languages.find((l) => l.name === input.toLanguage);
+  if (!target) return notFound(input);
+  if (languageRegistryKey(target) !== input.key) {
+    // prettier-ignore
+    return { ok: false, status: 400, error: `Language '${input.toLanguage}' does not have code ${input.key}; set its code first` };
+  }
+  const registry = await readRegistryStrict(input.kv);
+  const previous = previousOwner(registry.entries.get(input.key), input);
+  const previousList = !previous
+    ? null
+    : previous.org === input.toOrg
+      ? toList
+      : await readOrgLanguagesStrict(input.kv, previous.org);
+  return { toList, target, registry, previous, previousList };
+}
+
+/** Unpublish the previous owner's copy (it stays as a draft) if it still holds the key. */
+async function unpublishPrevious(input: TransferInput, state: TransferState): Promise<void> {
+  if (!state.previous || !state.previousList) return;
+  const { org, language } = state.previous;
+  const copy = state.previousList.languages.find((l) => l.name === language);
+  if (!copy || heldKey(copy) !== input.key) return;
   input.onStep?.('unpublish_previous');
-  previous.published = false;
-  await writeOrgLanguages(input.kv, entry.org, owner);
+  copy.published = false;
+  await writeOrgLanguages(input.kv, org, state.previousList);
 }
 
 /**
- * Move `key` to `toOrg`'s `toLanguage`. Idempotent: each step checks whether
- * it is already done, so running it again after a failure finishes the job.
+ * Move `key` to `toOrg`'s `toLanguage`. Every read happens before any write.
+ * Then: publish the target, point the registry at it (recording
+ * `transferred_from`), and unpublish the previous owner's copy.
  *
- * Order: publish the target, unpublish the previous owner, then point the
- * registry. The registry moves LAST so a failure part-way leaves it naming the
- * previous owner, and a re-run can still find (and unpublish) that copy.
+ * The registry always names a published language, so no step leaves a stale
+ * entry for a normal publish to take over. Idempotent: each step checks
+ * whether it is already done, and a re-run finds the previous owner through
+ * `transferred_from`, so running it again after a failure finishes the job.
  */
 export async function transferRegistryKey(input: TransferInput): Promise<TransferOutcome> {
-  const notReady = await publishTarget(input);
-  if (notReady) return notReady;
-  const registry = await readRegistryStrict(input.kv);
-  const entry = registry.entries.get(input.key);
-  const moving = entry !== undefined && !pointsAt(entry, input.toOrg, input.toLanguage);
-  if (moving) await unpublishPrevious(input, entry);
-  const target = (await readOrgLanguagesStrict(input.kv, input.toOrg)).languages.find(
-    (l) => l.name === input.toLanguage
-  )!;
-  const next = entryFor(input.toOrg, target, input.now ?? new Date());
-  input.onStep?.('point_registry');
-  registry.entries.set(input.key, next);
-  await writeRegistry(input.kv, registry);
-  input.logger.log('language_registry_transferred', {
-    key: input.key,
-    to_org: input.toOrg,
-    to_language: input.toLanguage,
-    from_org: moving ? entry.org : null,
-    from_language: moving ? entry.language : null,
-  });
-  return {
-    ok: true,
-    entry: next,
-    previous: moving ? { org: entry.org, language: entry.language } : null,
+  const state = await readTransferState(input);
+  if ('ok' in state) return state;
+  await publishTarget(input, state);
+  const entry = await pointRegistry(input, state);
+  await unpublishPrevious(input, state);
+  const { previous } = state;
+  // prettier-ignore
+  input.logger.log('language_registry_transferred', { key: input.key, to_org: input.toOrg, to_language: input.toLanguage, from_org: previous?.org ?? null, from_language: previous?.language ?? null });
+  return { ok: true, entry, previous };
+}
+
+/** Publish the target if it is still a draft. */
+async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
+  if (state.target.published === true) return;
+  input.onStep?.('publish_target');
+  state.target.published = true;
+  await writeOrgLanguages(input.kv, input.toOrg, state.toList);
+}
+
+/** Point the key at the target, recording where it came from. */
+async function pointRegistry(input: TransferInput, state: TransferState): Promise<RegistryEntry> {
+  const current = state.registry.entries.get(input.key);
+  if (current && pointsAt(current, input.toOrg, input.toLanguage)) return current;
+  const entry: RegistryEntry = {
+    ...entryFor(input.toOrg, state.target, input.now ?? new Date()),
+    ...(state.previous ? { transferred_from: state.previous } : {}),
   };
+  input.onStep?.('point_registry');
+  state.registry.entries.set(input.key, entry);
+  await writeRegistry(input.kv, state.registry);
+  return entry;
 }
 
 // ─── Check report ─────────────────────────────────────────────────────────────
