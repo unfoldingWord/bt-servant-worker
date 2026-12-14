@@ -1689,7 +1689,7 @@ async function saveLanguage(
     const outcome = await persistLanguageSave({ kv, org, orgLanguages, before, after: result.savedLanguage, logger });
     if (!outcome.ok) {
       // prettier-ignore
-      logger.warn('admin_action', { action: 'upsert_language', org, language_name: languageInput.name, rejected: 'language_code_owned', owner_org: outcome.conflict.owner_org });
+      logger.warn('admin_action', { action: 'upsert_language', org, language_name: languageInput.name, rejected: outcome.conflict.code, owner_org: outcome.conflict.owner_org });
       return { status: 409, body: outcome.conflict };
     }
     logger.log('admin_action', {

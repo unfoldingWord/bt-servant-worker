@@ -34,9 +34,13 @@ import {
   writeRegistry,
 } from './store.js';
 
-/** The 409 body when another language already holds the key. */
+/**
+ * The 409 body when another language already holds the key
+ * (`language_code_owned`), or a transfer of the key is unfinished
+ * (`language_transfer_unfinished`; owner fields name the last owner it touched).
+ */
 export interface CodeOwnedConflict {
-  code: 'language_code_owned';
+  code: 'language_code_owned' | 'language_transfer_unfinished';
   error: string;
   owner_org: string;
   owner_language: string;
@@ -110,6 +114,29 @@ async function findConflict(
 }
 
 /**
+ * While a transfer of `key` has cleanup left (`registry.pending`), only the
+ * language the registry names may save as a holder of the key. Anyone else's
+ * publish would add a copy the transfer does not know about, so it is refused
+ * until a super admin re-runs the transfer.
+ */
+function unfinishedTransfer(
+  input: SaveInput,
+  key: string,
+  registry: LanguageRegistry
+): CodeOwnedConflict | null {
+  const pending = registry.pending.get(key);
+  if (!pending || pending.length === 0) return null;
+  if (pointsAt(registry.entries.get(key), input.org, input.after.name)) return null;
+  const last = pending.at(-1)!;
+  return {
+    code: 'language_transfer_unfinished',
+    error: `A transfer of ${key} is unfinished. Ask a super admin to run the transfer again before publishing it.`,
+    owner_org: last.org,
+    owner_language: last.language,
+  };
+}
+
+/**
  * True when the stored entry already says exactly what this save would write.
  * A publish (the language did not hold the key before this save) always
  * rewrites, so the claim's `updatedAt` is fresh and the grace period covers
@@ -130,7 +157,8 @@ async function claimKey(
   key: string
 ): Promise<{ claimed: boolean } | { conflict: CodeOwnedConflict }> {
   const entry = registry.entries.get(key);
-  const conflict = await findConflict(input, key, entry);
+  const conflict =
+    unfinishedTransfer(input, key, registry) ?? (await findConflict(input, key, entry));
   if (conflict) return { conflict };
   if (entryCurrent(entry, input, key)) return { claimed: false };
   const wasOurs = pointsAt(entry, input.org, input.after.name);

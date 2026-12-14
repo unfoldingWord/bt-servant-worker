@@ -419,6 +419,39 @@ describe('pending transfer cleanup survives saves and later transfers', () => {
   });
 });
 
+describe('publishing while a transfer is unfinished', () => {
+  it('refuses another org until the transfer is re-run', async () => {
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 1); // intent ok, point fails
+    const run = () =>
+      transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg: 'other', toLanguage: 'msa', logger });
+    await expect(run()).rejects.toThrow();
+    kv.failPutAfter.clear();
+    expect(kv.registry().arb).toBeUndefined(); // unowned key, target already published
+
+    const blocked = await save('third', arabic());
+    expect(blocked).toMatchObject({
+      ok: false,
+      conflict: { code: 'language_transfer_unfinished', owner_org: 'other' },
+    });
+
+    expect(await run()).toMatchObject({ ok: true });
+    expect(kv.pending().arb).toBeUndefined();
+    expect((await save('third', arabic())).ok).toBe(false); // now plainly owned by other
+  });
+
+  it('lets the registered owner keep saving', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPut.add('jordan:languages');
+    await expect(
+      transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg: 'other', toLanguage: 'msa', logger })
+    ).rejects.toThrow();
+    kv.failPut.clear();
+    expect(await save('other', arabic({ name: 'msa', label: 'MSA' }))).toEqual({ ok: true });
+  });
+});
+
 describe('claim freshness on publish', () => {
   it('republishing against an old claim of its own refreshes updatedAt', async () => {
     const old = new Date(Date.now() - 10 * 60 * 1000);
