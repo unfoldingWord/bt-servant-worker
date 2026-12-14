@@ -128,7 +128,7 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
   }
   for (const org of changedOrgs) {
     input.onStep?.('unpublish_previous');
-    await writeOrgLanguages(input.kv, org, state.lists.get(org)!);
+    await writeOrgLanguages(input.kv, org, state.lists.get(org)!, input.logger);
   }
 }
 
@@ -166,14 +166,14 @@ async function recordIntent(input: TransferInput, state: TransferState): Promise
   input.onStep?.('record_intent');
   const target = { org: input.toOrg, language: input.toLanguage };
   state.registry.pending.set(input.key, [...state.pending, target]);
-  await writeRegistry(input.kv, state.registry);
+  await writeRegistry(input.kv, state.registry, input.logger);
 }
 
 /** Step 5: drop the finished cleanup list. A failure is logged and harmless. */
 async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
   state.registry.pending.delete(input.key);
   try {
-    await writeRegistry(input.kv, state.registry);
+    await writeRegistry(input.kv, state.registry, input.logger);
   } catch (error) {
     input.logger.warn('language_registry_pending_clear_failed', {
       key: input.key,
@@ -187,7 +187,7 @@ async function publishTarget(input: TransferInput, state: TransferState): Promis
   if (state.target.published === true) return;
   input.onStep?.('publish_target');
   state.target.published = true;
-  await writeOrgLanguages(input.kv, input.toOrg, state.toList);
+  await writeOrgLanguages(input.kv, input.toOrg, state.toList, input.logger);
 }
 
 /**
@@ -198,7 +198,7 @@ async function pointRegistry(input: TransferInput, state: TransferState): Promis
   const entry = entryFor(input.toOrg, state.target, input.now ?? new Date());
   input.onStep?.('point_registry');
   state.registry.entries.set(input.key, entry);
-  await writeRegistry(input.kv, state.registry);
+  await writeRegistry(input.kv, state.registry, input.logger);
   return entry;
 }
 

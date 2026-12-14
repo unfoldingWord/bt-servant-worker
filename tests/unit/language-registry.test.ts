@@ -2,7 +2,7 @@
  * worker#487: global language registry writes, the publish block, transfer and
  * the check report, against an in-memory KV that can fail on demand.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Language, OrgLanguages } from '../../src/types/languages.js';
 import {
   persistLanguageSave,
@@ -26,6 +26,8 @@ class TestKV {
   failPut = new Set<string>();
   /** key -> number of puts still allowed before every later put fails */
   failPutAfter = new Map<string, number>();
+  /** key -> number of upcoming puts that answer 429 (KV's one-write-per-second limit) */
+  rateLimited = new Map<string, number>();
 
   async get(key: string): Promise<unknown> {
     if (this.failGet.has(key)) throw new Error(`get ${key} failed`);
@@ -34,6 +36,11 @@ class TestKV {
   }
   async put(key: string, value: string): Promise<void> {
     if (this.failPut.has(key)) throw new Error(`put ${key} failed`);
+    const limited = this.rateLimited.get(key) ?? 0;
+    if (limited > 0) {
+      this.rateLimited.set(key, limited - 1);
+      throw new Error('KV PUT failed: 429 Too Many Requests');
+    }
     const allowed = this.failPutAfter.get(key);
     if (allowed !== undefined) {
       if (allowed <= 0) throw new Error(`put ${key} failed`);
@@ -468,5 +475,52 @@ describe('isRegistryKey', () => {
     expect(isRegistryKey('ara')).toBe(false);
     expect(isRegistryKey('ind-xyz')).toBe(false);
     expect(isRegistryKey('ind-dcv-x')).toBe(false);
+  });
+});
+
+describe('KV one-write-per-second limit (429)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('retries a rate-limited registry write and logs the retry', async () => {
+    kv.rateLimited.set(LANGUAGE_REGISTRY_KV_KEY, 2);
+    const pending = save('jordan', arabic());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await pending).toEqual({ ok: true });
+    expect(kv.registry().arb?.org).toBe('jordan');
+    expect(logger.warn).toHaveBeenCalledWith(
+      'kv_write_rate_limited_retry',
+      expect.objectContaining({ key: LANGUAGE_REGISTRY_KV_KEY, attempt: 2 })
+    );
+  });
+
+  it('a transfer survives back-to-back registry writes being rate limited', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.rateLimited.set(LANGUAGE_REGISTRY_KV_KEY, 1);
+    const pending = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await pending).toMatchObject({ ok: true });
+    expect(kv.registry().arb?.org).toBe('other');
+  });
+
+  it('gives up after three retries', async () => {
+    kv.rateLimited.set(LANGUAGE_REGISTRY_KV_KEY, 4);
+    const pending = save('jordan', arabic());
+    const settled = pending.catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(((await settled) as Error).message).toContain('429');
+  });
+
+  it('does not retry other errors', async () => {
+    kv.failPut.add(LANGUAGE_REGISTRY_KV_KEY);
+    await expect(save('jordan', arabic())).rejects.toThrow('put __language_registry__ failed');
+    expect(logger.warn).not.toHaveBeenCalledWith('kv_write_rate_limited_retry', expect.anything());
   });
 });

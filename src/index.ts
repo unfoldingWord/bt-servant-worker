@@ -36,6 +36,7 @@ import {
 import {
   readRegistryStrict,
   RegistryUnavailableError,
+  writeOrgLanguages,
 } from './services/language-registry/store.js';
 import {
   checkRegistry,
@@ -1754,7 +1755,7 @@ app.delete('/api/v1/admin/orgs/:org/languages/:languageName', async (c) => {
 
     if (removed) {
       orgLanguages.languages = filtered;
-      await c.env.PROMPT_OVERRIDES.put(`${org}:languages`, JSON.stringify(orgLanguages));
+      await writeOrgLanguages(c.env.PROMPT_OVERRIDES, org, orgLanguages, logger);
       // #487: list first, then release the key it held (a failure leaves a stale entry, logged).
       await releaseDeletedLanguage(c.env.PROMPT_OVERRIDES, org, removedLanguage, logger);
     }

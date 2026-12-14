@@ -13,6 +13,7 @@
  */
 import type { Language, OrgLanguages } from '../../types/languages.js';
 import { languageRegistryKey } from '../../types/languages.js';
+import type { RequestLogger } from '../../utils/logger.js';
 
 export const LANGUAGE_REGISTRY_KV_KEY = '__language_registry__';
 
@@ -127,14 +128,54 @@ export async function readRegistryStrict(kv: KVNamespace): Promise<LanguageRegis
   };
 }
 
-export async function writeRegistry(kv: KVNamespace, registry: LanguageRegistry): Promise<void> {
+/** KV allows one write per second to a key; a faster one fails with 429. */
+export const KV_RATE_LIMIT_RETRY_MS = 1100;
+const KV_RATE_LIMIT_RETRIES = 3;
+
+function isRateLimited(error: unknown): boolean {
+  return /\b429\b|too many requests/i.test(describe(error));
+}
+
+/**
+ * `kv.put`, retried (after just over a second, up to 3 times) when KV answers
+ * 429 for writing the same key too often. A transfer writes the registry key
+ * several times within a second. Each retry is logged; any other error, or a
+ * 429 after the last retry, is thrown.
+ */
+async function putWithRetry(
+  kv: KVNamespace,
+  key: string,
+  value: string,
+  logger: RequestLogger
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await kv.put(key, value);
+      return;
+    } catch (error) {
+      if (!isRateLimited(error) || attempt >= KV_RATE_LIMIT_RETRIES) throw error;
+      logger.warn('kv_write_rate_limited_retry', {
+        key,
+        attempt: attempt + 1,
+        error: describe(error),
+      });
+      await new Promise((resolve) => setTimeout(resolve, KV_RATE_LIMIT_RETRY_MS));
+    }
+  }
+}
+
+export async function writeRegistry(
+  kv: KVNamespace,
+  registry: LanguageRegistry,
+  logger: RequestLogger
+): Promise<void> {
   const pending = [...registry.pending].filter(([, owners]) => owners.length > 0);
   const stored: StoredRegistry = {
     version: 1,
     entries: Object.fromEntries(registry.entries),
     ...(pending.length > 0 ? { pending: Object.fromEntries(pending) } : {}),
   };
-  await kv.put(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(stored));
+  await putWithRetry(kv, LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(stored), logger);
 }
 
 /** An org's languages, or an empty list when the org has none. */
@@ -154,9 +195,10 @@ export async function readOrgLanguagesStrict(kv: KVNamespace, org: string): Prom
 export async function writeOrgLanguages(
   kv: KVNamespace,
   org: string,
-  orgLanguages: OrgLanguages
+  orgLanguages: OrgLanguages,
+  logger: RequestLogger
 ): Promise<void> {
-  await kv.put(`${org}:languages`, JSON.stringify(orgLanguages));
+  await putWithRetry(kv, `${org}:languages`, JSON.stringify(orgLanguages), logger);
 }
 
 /** The registry key a language holds: only a PUBLISHED language with a code holds one. */

@@ -136,7 +136,7 @@ async function claimKey(
   const wasOurs = pointsAt(entry, input.org, input.after.name);
   const now = input.now ?? new Date();
   registry.entries.set(key, entryFor(input.org, input.after, now));
-  await writeRegistry(input.kv, registry);
+  await writeRegistry(input.kv, registry, input.logger);
   return { claimed: !wasOurs };
 }
 
@@ -156,7 +156,7 @@ export async function releaseKey(
     const registry = await readRegistryStrict(kv);
     if (!pointsAt(registry.entries.get(key), org, language)) return;
     registry.entries.delete(key);
-    await writeRegistry(kv, registry);
+    await writeRegistry(kv, registry, logger);
     logger.log('language_registry_released', { key, org, language });
   } catch (error) {
     logger.warn('language_registry_release_failed', {
@@ -171,7 +171,7 @@ export async function releaseKey(
 /** Write the org's list; on failure give back a key this save newly claimed, then rethrow. */
 async function writeListOrRollback(input: SaveInput, newKey: string | null, claimed: boolean) {
   try {
-    await writeOrgLanguages(input.kv, input.org, input.orgLanguages);
+    await writeOrgLanguages(input.kv, input.org, input.orgLanguages, input.logger);
   } catch (error) {
     input.logger.error('language_save_list_write_failed', error, {
       org: input.org,
