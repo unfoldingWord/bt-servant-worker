@@ -18,6 +18,7 @@ import {
   transferRegistryKey,
 } from '../../src/services/language-registry/transfer-check.js';
 import { createMockLogger } from '../helpers/mock-logger.js';
+import { deleteLanguage } from '../../src/index.js';
 
 /** In-memory KV with list() and per-key get/put failure injection. */
 class TestKV {
@@ -697,6 +698,28 @@ describe('a 429 retry re-reads the org list (George round 3)', () => {
     });
     const names = kv.languages('jordan').languages.map((x) => x.name);
     expect(names).toEqual(expect.arrayContaining(['notes', 'added', 'arabic']));
+  });
+});
+
+describe('language delete re-reads on every write attempt (George round 4)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('a sibling edited during a 429 wait survives the delete, and the key is released', async () => {
+    await save('jordan', arabic());
+    const list = kv.languages('jordan');
+    list.languages.push({ name: 'sibling', document: 'v1' });
+    kv.store.set('jordan:languages', JSON.stringify(list));
+    kv.rateLimited.set('jordan:languages', 1);
+    const pending = deleteLanguage(kv.asKV(), 'jordan', 'arabic', logger);
+    await vi.advanceTimersByTimeAsync(10);
+    const l = kv.languages('jordan');
+    l.languages = l.languages.map((x) => (x.name === 'sibling' ? { ...x, document: 'v2' } : x));
+    kv.store.set('jordan:languages', JSON.stringify(l));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((await pending).status).toBe(200);
+    expect(kv.languages('jordan').languages).toEqual([{ name: 'sibling', document: 'v2' }]);
+    expect(kv.registry().arb).toBeUndefined();
   });
 });
 

@@ -214,16 +214,6 @@ export async function readOrgLanguagesStrict(kv: KVNamespace, org: string): Prom
   return raw as OrgLanguages;
 }
 
-export async function writeOrgLanguages(
-  kv: KVNamespace,
-  org: string,
-  orgLanguages: OrgLanguages,
-  logger: RequestLogger
-): Promise<void> {
-  const body = JSON.stringify(orgLanguages);
-  await putWithRetry(kv, `${org}:languages`, async () => body, logger);
-}
-
 /**
  * Change an org's language list without writing back a stale copy: every
  * attempt, including each 429 retry, re-reads the list strictly and applies

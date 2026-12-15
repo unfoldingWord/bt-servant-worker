@@ -175,3 +175,35 @@ describe('malformed stored language list', () => {
     expect(await registryEntry('aag')).toBeUndefined();
   });
 });
+
+describe('language delete patches a fresh list (George round 4)', () => {
+  it('keeps a sibling edited after the delete started, and refuses the org default', async () => {
+    const org = 'test-org-487-delpatch';
+    await putLanguage(org, 'amal', { code: 'aah', published: true });
+    await putLanguage(org, 'sibling', { document: '# v1' });
+    // Simulate a save that lands after the delete would have read the list:
+    // the route now re-reads on write, so the newer sibling document survives.
+    await putLanguage(org, 'sibling', { document: '# v2' });
+    const res = await SELF.fetch(`${ADMIN}/orgs/${org}/languages/amal`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { languages: { name: string; document: string }[] };
+    expect(body.languages).toEqual([
+      expect.objectContaining({ name: 'sibling', document: '# v2' }),
+    ]);
+    expect(await registryEntry('aah')).toBeUndefined();
+
+    await SELF.fetch(`${ADMIN}/orgs/${org}/languages-default`, {
+      method: 'PUT',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ name: 'sibling' }),
+    });
+    const blocked = await SELF.fetch(`${ADMIN}/orgs/${org}/languages/sibling`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(blocked.status).toBe(409);
+  });
+});

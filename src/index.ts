@@ -35,10 +35,10 @@ import {
 } from './services/language-registry/claims.js';
 import {
   LANGUAGE_REGISTRY_KV_KEY,
+  patchOrgLanguages,
   readOrgLanguagesStrict,
   readRegistryStrict,
   RegistryUnavailableError,
-  writeOrgLanguages,
 } from './services/language-registry/store.js';
 import {
   checkRegistry,
@@ -1730,62 +1730,57 @@ async function saveLanguage(
 }
 
 app.delete('/api/v1/admin/orgs/:org/languages/:languageName', async (c) => {
-  const org = c.req.param('org');
   const languageName = c.req.param('languageName');
-  const logger = c.get('logger');
-
   const nameError = validateLanguageName(languageName);
   if (nameError) {
     return c.json({ error: nameError }, 400);
   }
+  // prettier-ignore
+  const result = await deleteLanguage(c.env.PROMPT_OVERRIDES, c.req.param('org'), languageName, c.get('logger'));
+  return c.json(result.body, result.status);
+});
 
+/**
+ * Delete one language. #487: the org list is patched through a fresh read on
+ * every write attempt (including 429 retries), so only this language is
+ * removed and a concurrent save to another language of the org is kept. The
+ * registry key is released from the copy actually removed, after the list.
+ */
+export async function deleteLanguage(
+  kv: KVNamespace,
+  org: string,
+  languageName: string,
+  logger: RequestLogger
+): Promise<{ status: 200 | 409 | 500 | 503; body: object }> {
+  let removed: Language | undefined;
+  let isDefault = false;
+  const patch = (list: OrgLanguages) => {
+    isDefault = list.defaultLanguage === languageName;
+    const idx = list.languages.findIndex((l) => l.name === languageName);
+    if (isDefault || idx < 0) return false;
+    [removed] = list.languages.splice(idx, 1);
+    return true;
+  };
   try {
-    const orgLanguages = (await c.env.PROMPT_OVERRIDES.get<OrgLanguages>(
-      `${org}:languages`,
-      'json'
-    )) ?? {
-      languages: [],
-    };
-
-    if (orgLanguages.defaultLanguage === languageName) {
-      logger.warn('admin_action', {
-        action: 'delete_language',
-        org,
-        language_name: languageName,
-        rejected: 'is_org_default',
-      });
-      return c.json(
-        {
-          error: `Language '${languageName}' is the org default language — unset or reassign the default first`,
-        },
-        409
-      );
+    const written = await patchOrgLanguages(kv, org, patch, logger);
+    if (isDefault) {
+      // prettier-ignore
+      logger.warn('admin_action', { action: 'delete_language', org, language_name: languageName, rejected: 'is_org_default' });
+      // prettier-ignore
+      return { status: 409, body: { error: `Language '${languageName}' is the org default language — unset or reassign the default first` } };
     }
-
-    const removedLanguage = orgLanguages.languages.find((l) => l.name === languageName);
-    const filtered = orgLanguages.languages.filter((l) => l.name !== languageName);
-    const removed = filtered.length !== orgLanguages.languages.length;
-
-    if (removed) {
-      orgLanguages.languages = filtered;
-      await writeOrgLanguages(c.env.PROMPT_OVERRIDES, org, orgLanguages, logger);
-      // #487: list first, then release the key it held (a failure leaves a stale entry, logged).
-      await releaseDeletedLanguage(c.env.PROMPT_OVERRIDES, org, removedLanguage, logger);
-    }
-
-    logger.log('admin_action', {
-      action: 'delete_language',
-      org,
-      language_name: languageName,
-      language_count: orgLanguages.languages.length,
-      already_absent: !removed,
-    });
-    return c.json({ org, languages: orgLanguages.languages, message: 'Language deleted' });
+    // list first, then release the key it held (a failure leaves a stale entry, logged)
+    if (removed) await releaseDeletedLanguage(kv, org, removed, logger);
+    const languages = (written ?? (await readOrgLanguagesStrict(kv, org))).languages;
+    // prettier-ignore
+    logger.log('admin_action', { action: 'delete_language', org, language_name: languageName, language_count: languages.length, already_absent: !removed });
+    return { status: 200, body: { org, languages, message: 'Language deleted' } };
   } catch (error) {
     logger.error('admin_action', error, { action: 'delete_language', org });
-    return c.json({ error: 'Failed to delete language from storage' }, 500);
+    const status = error instanceof RegistryUnavailableError ? 503 : 500;
+    return { status, body: { error: 'Failed to delete language from storage' } };
   }
-});
+}
 
 // Org default language (worker#356): the chat-time fallback when a turn has
 // no `@`-trigger and no per-user persisted selection. A sibling route rather
