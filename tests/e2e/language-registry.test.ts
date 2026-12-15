@@ -8,7 +8,7 @@
  *
  * Skipped on Windows (SQLite/workerd incompatibility). Runs in CI on Linux.
  */
-import { SELF } from 'cloudflare:test';
+import { env, SELF } from 'cloudflare:test';
 import { describe, it, expect } from 'vitest';
 
 const AUTH = { Authorization: 'Bearer test-api-key' };
@@ -159,5 +159,19 @@ describe('reserved org id', () => {
       expect(res.status, `${method} ${path}`).toBe(400);
     }
     expect(await registryEntry('aaf')).toMatchObject({ org: 'test-org-487-res' });
+  });
+});
+
+describe('malformed stored language list', () => {
+  it('a PUT to an org whose stored list is malformed is refused with 503 and writes nothing', async () => {
+    const org = 'test-org-487-bad';
+    const bad = JSON.stringify({
+      languages: [{ name: 'akum', document: 'd', code: 'aae', published: 'true' }],
+    });
+    await env.PROMPT_OVERRIDES.put(`${org}:languages`, bad);
+    const res = await putLanguage(org, 'other', { code: 'aag', published: true });
+    expect(res.status).toBe(503);
+    expect(await env.PROMPT_OVERRIDES.get(`${org}:languages`)).toBe(bad);
+    expect(await registryEntry('aag')).toBeUndefined();
   });
 });

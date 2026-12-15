@@ -35,6 +35,7 @@ import {
 } from './services/language-registry/claims.js';
 import {
   LANGUAGE_REGISTRY_KV_KEY,
+  readOrgLanguagesStrict,
   readRegistryStrict,
   RegistryUnavailableError,
   writeOrgLanguages,
@@ -1689,9 +1690,9 @@ async function saveLanguage(
   try {
     // NOTE: This read-modify-write pattern can race with concurrent requests (last write wins).
     // This is acceptable for admin endpoints which are low-volume and authenticated.
-    const orgLanguages = (await kv.get<OrgLanguages>(`${org}:languages`, 'json')) ?? {
-      languages: [],
-    };
+    // #487: strict read, so a malformed stored identity fails closed (503)
+    // instead of feeding the registry's ownership decisions.
+    const orgLanguages = await readOrgLanguagesStrict(kv, org);
     const before = orgLanguages.languages.find((l) => l.name === languageInput.name);
     const result = upsertLanguage(orgLanguages, languageInput, org, logger);
     if (!result.ok) return { status: 400, body: { error: result.error } };
