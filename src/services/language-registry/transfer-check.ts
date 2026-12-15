@@ -17,6 +17,7 @@ import {
   readOrgLanguagesStrict,
   readRegistryStrict,
   RegistryEntry,
+  RegistryUnavailableError,
   RegistryOwner,
   writeOrgLanguages,
   writeRegistry,
@@ -56,7 +57,11 @@ interface TransferState {
   previous: RegistryOwner | null;
   /** Every copy that must end up unpublished (never the target). */
   pending: RegistryOwner[];
-  /** Language lists of the orgs in `pending`, keyed by org (shares `toList`). */
+  /**
+   * Language lists of the orgs in `pending`, keyed by org (shares `toList`).
+   * Read before any write so an unreadable list fails before intent is
+   * recorded; the writes re-read each list rather than reuse this snapshot.
+   */
   lists: Map<string, OrgLanguages>;
 }
 
@@ -117,19 +122,45 @@ async function readTransferState(input: TransferInput): Promise<TransferState | 
   return { toList, target, registry, previous: pending.at(-1) ?? null, pending, lists };
 }
 
-/** Unpublish every pending copy that still holds the key; they stay as drafts. */
+/**
+ * Unpublish every pending copy that still holds the key; they stay as drafts.
+ * Each org's list is re-read just before its write and only `published` is
+ * changed, so an admin save made since the transfer's first read (a document,
+ * a label, a new language) is not overwritten by that earlier snapshot.
+ */
 async function unpublishPending(input: TransferInput, state: TransferState): Promise<void> {
-  const changedOrgs = new Set<string>();
+  const byOrg = new Map<string, Set<string>>();
   for (const { org, language } of state.pending) {
-    const copy = state.lists.get(org)?.languages.find((l) => l.name === language);
-    if (!copy || heldKey(copy) !== input.key) continue;
-    copy.published = false;
-    changedOrgs.add(org);
+    byOrg.set(org, (byOrg.get(org) ?? new Set()).add(language));
   }
-  for (const org of changedOrgs) {
+  for (const [org, names] of byOrg) {
+    const list = await readOrgLanguagesStrict(input.kv, org);
+    if (!unpublishCopies(input, org, list, names)) continue;
     input.onStep?.('unpublish_previous');
-    await writeOrgLanguages(input.kv, org, state.lists.get(org)!, input.logger);
+    await writeOrgLanguages(input.kv, org, list, input.logger);
   }
+}
+
+/** Set `published` (only) on a freshly read list; true when anything changed. */
+function unpublishCopies(
+  input: TransferInput,
+  org: string,
+  list: OrgLanguages,
+  names: Set<string>
+): boolean {
+  let changed = false;
+  for (const copy of list.languages) {
+    const isTargetCopy = org === input.toOrg && copy.name === input.toLanguage;
+    if (isTargetCopy) {
+      // Never let a lagging read of the target's org undo step 2's publish.
+      changed ||= copy.published !== true;
+      copy.published = true;
+    } else if (names.has(copy.name) && heldKey(copy) === input.key) {
+      copy.published = false;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /**
@@ -181,12 +212,29 @@ async function clearPending(input: TransferInput, state: TransferState): Promise
   await writeRegistry(input.kv, state.registry, input.logger);
 }
 
-/** Publish the target if it is still a draft. */
+/**
+ * Publish the target if it is still a draft. The target org's list is
+ * re-read just before the write and only `published` is changed, so a save
+ * made since the transfer's first read is kept. If the target was deleted or
+ * its code changed meanwhile, stop (503, "run it again"): the re-run answers
+ * 404 or 400 from a fresh read, and the registry never names a language that
+ * does not hold the key.
+ */
 async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
-  if (state.target.published === true) return;
   input.onStep?.('publish_target');
-  state.target.published = true;
-  await writeOrgLanguages(input.kv, input.toOrg, state.toList, input.logger);
+  const list = await readOrgLanguagesStrict(input.kv, input.toOrg);
+  const target = list.languages.find((l) => l.name === input.toLanguage);
+  if (!target || languageRegistryKey(target) !== input.key) {
+    throw new RegistryUnavailableError(
+      `Language '${input.toLanguage}' of ${input.toOrg} changed during the transfer`,
+      'target_changed'
+    );
+  }
+  state.toList = list;
+  state.target = target;
+  if (target.published === true) return;
+  target.published = true;
+  await writeOrgLanguages(input.kv, input.toOrg, list, input.logger);
 }
 
 /**

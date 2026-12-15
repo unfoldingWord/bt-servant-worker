@@ -560,6 +560,47 @@ describe('full-review fixes', () => {
   });
 });
 
+describe('transferRegistryKey: saves made during the transfer survive', () => {
+  /** Run a transfer jordan:arabic -> other:msa, calling `during` after its first reads. */
+  const runWith = (during: () => void) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        if (s === 'record_intent') during();
+      },
+    });
+
+  it('keeps documents and languages written after the first read, changing only published', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const result = await runWith(() => {
+      kv.seed('jordan', arabic({ document: 'newer' }), { name: 'swahili', document: 's' });
+      kv.seed('other', arabic({ name: 'msa', document: 'newer', published: false }));
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(kv.languages('jordan').languages).toEqual([
+      arabic({ document: 'newer', published: false }),
+      { name: 'swahili', document: 's' },
+    ]);
+    expect(kv.languages('other').languages).toEqual([
+      arabic({ name: 'msa', document: 'newer', published: true }),
+    ]);
+  });
+
+  it('stops when the target is deleted after the first read; a re-run answers 404', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    await expect(runWith(() => kv.seed('other'))).rejects.toBeInstanceOf(RegistryUnavailableError);
+    expect(kv.registry().arb?.org).toBe('jordan');
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(await runWith(() => undefined)).toMatchObject({ ok: false, status: 404 });
+  });
+});
+
 describe('isRegistryKey', () => {
   it('accepts codes and code-dcv only', () => {
     expect(isRegistryKey('arb')).toBe(true);
