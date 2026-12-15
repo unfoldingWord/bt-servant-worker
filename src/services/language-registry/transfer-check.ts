@@ -11,6 +11,7 @@ import { languageRegistryKey } from '../../types/languages.js';
 import type { Language, OrgLanguages } from '../../types/languages.js';
 import {
   entryFor,
+  entryIsFresh,
   heldKey,
   LanguageRegistry,
   pointsAt,
@@ -322,7 +323,10 @@ export async function checkRegistry(
     held.set(org, new Set(languages.map((l) => `${l.name}\n${l.key}`)));
     problems.push(...orgProblems(org, languages, registry.entries));
   }
+  const now = new Date();
   for (const [key, entry] of registry.entries) {
+    // A claim inside its grace period may still be writing its list.
+    if (entryIsFresh(entry, now)) continue;
     if (!held.get(entry.org)?.has(`${entry.language}\n${key}`)) {
       problems.push({ problem: 'stale_entry', key, org: entry.org, language: entry.language });
     }

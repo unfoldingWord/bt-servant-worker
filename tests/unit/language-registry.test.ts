@@ -479,7 +479,7 @@ describe('claim freshness on publish', () => {
 
 describe('checkRegistry', () => {
   it('reports stale entries, missing entries and other owners', async () => {
-    await save('jordan', arabic());
+    await save('jordan', arabic(), new Date(Date.now() - 10 * 60 * 1000)); // past its grace
     await save('jordan', { name: 'levantine', document: 'd', code: 'apc', published: true });
     kv.seed(
       'jordan',
@@ -598,6 +598,14 @@ describe('transferRegistryKey: saves made during the transfer survive', () => {
     expect(kv.registry().arb?.org).toBe('jordan');
     expect(kv.languages('jordan').languages[0]?.published).toBe(true);
     expect(await runWith(() => undefined)).toMatchObject({ ok: false, status: 404 });
+  });
+});
+
+describe('checkRegistry: claims in their grace period', () => {
+  it('does not flag a fresh claim as stale while its list write may be in flight', async () => {
+    await save('jordan', arabic());
+    kv.seed('jordan', arabic({ published: false })); // list not visible yet
+    expect((await checkRegistry(kv.asKV())).problems).toEqual([]);
   });
 });
 
