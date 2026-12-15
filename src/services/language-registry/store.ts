@@ -179,14 +179,29 @@ export async function writeRegistry(
   await putWithRetry(kv, LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(stored), logger);
 }
 
+const optional = (v: unknown, type: 'string' | 'boolean') => v === undefined || typeof v === type;
+
+/**
+ * A stored language whose fields have the types ownership decisions read: a
+ * malformed `published` or `code` must fail closed, not read as "draft" and
+ * let another org take the key.
+ */
+function isStoredLanguage(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const { name, document, label, published, code, variant } = value;
+  if (typeof name !== 'string' || typeof document !== 'string') return false;
+  // label: the language validator has always accepted null, so stored data may hold it.
+  if (!(label === null || optional(label, 'string')) || !optional(published, 'boolean'))
+    return false;
+  return optional(code, 'string') && (variant === undefined || variant === 'dcv');
+}
+
 /** An org's languages, or an empty list when the org has none. */
 export async function readOrgLanguagesStrict(kv: KVNamespace, org: string): Promise<OrgLanguages> {
   const raw = await readJsonStrict(kv, `${org}:languages`);
   if (raw === null) return { languages: [] };
   const value = raw as Partial<OrgLanguages>;
-  const valid =
-    Array.isArray(value.languages) &&
-    value.languages.every((l) => isPlainObject(l) && typeof l.name === 'string');
+  const valid = Array.isArray(value.languages) && value.languages.every(isStoredLanguage);
   if (!valid) {
     throw new RegistryUnavailableError(`Languages of ${org} are malformed`, 'unexpected shape');
   }

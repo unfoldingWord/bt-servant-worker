@@ -30,7 +30,7 @@ export function isRegistryKey(key: string): boolean {
 }
 
 export type TransferStep =
-  'record_intent' | 'publish_target' | 'point_registry' | 'unpublish_previous';
+  'record_intent' | 'publish_target' | 'point_registry' | 'unpublish_previous' | 'clear_pending';
 
 export type TransferOutcome =
   | { ok: true; entry: RegistryEntry; previous: { org: string; language: string } | null }
@@ -140,7 +140,8 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
  * 2. publish the target;
  * 3. point the registry at it;
  * 4. unpublish every pending copy except the target;
- * 5. clear `pending` (best effort; a leftover list only repeats no-op work).
+ * 5. clear `pending`. If that write fails the transfer reports it, because a
+ *    leftover list blocks other publishes of the key until a re-run clears it.
  *
  * The registry always names a published language, so no step leaves a stale
  * entry for a normal publish to take over. Idempotent: a re-run, to the same
@@ -169,17 +170,15 @@ async function recordIntent(input: TransferInput, state: TransferState): Promise
   await writeRegistry(input.kv, state.registry, input.logger);
 }
 
-/** Step 5: drop the finished cleanup list. A failure is logged and harmless. */
+/**
+ * Step 5: drop the finished cleanup list. A failure is thrown (the transfer
+ * reports step `clear_pending`): a leftover list blocks other orgs' publishes
+ * of the key, so the admin must re-run the transfer to clear it.
+ */
 async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
+  input.onStep?.('clear_pending');
   state.registry.pending.delete(input.key);
-  try {
-    await writeRegistry(input.kv, state.registry, input.logger);
-  } catch (error) {
-    input.logger.warn('language_registry_pending_clear_failed', {
-      key: input.key,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
+  await writeRegistry(input.kv, state.registry, input.logger);
 }
 
 /** Publish the target if it is still a draft. */

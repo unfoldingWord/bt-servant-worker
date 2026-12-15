@@ -115,6 +115,12 @@ describe('transfer and check', () => {
       body: JSON.stringify({ to_org: 'x' }),
     });
     expect(badBody.status).toBe(400);
+    const reservedTarget = await SELF.fetch(`${ADMIN}/language-registry/aad/transfer`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ to_org: '__language_registry__', to_language: 'y' }),
+    });
+    expect(reservedTarget.status).toBe(400);
   });
 
   it('serves the check report', async () => {

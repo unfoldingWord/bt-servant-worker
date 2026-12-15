@@ -1935,6 +1935,7 @@ function parseTransferTarget(body: unknown): { toOrg: string; toLanguage: string
   if (typeof body !== 'object' || body === null) return null;
   const { to_org: toOrg, to_language: toLanguage } = body as Record<string, unknown>;
   if (typeof toOrg !== 'string' || toOrg.length === 0 || validateOrgNotReserved(toOrg)) return null;
+  if (toOrg === LANGUAGE_REGISTRY_KV_KEY) return null;
   if (validateLanguageName(toLanguage) !== null) return null;
   return { toOrg, toLanguage: toLanguage as string };
 }

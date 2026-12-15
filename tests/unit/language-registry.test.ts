@@ -520,6 +520,46 @@ describe('checkRegistry: unfinished transfers', () => {
   });
 });
 
+describe('full-review fixes', () => {
+  it('a failed clear of pending fails the transfer at clear_pending, and a re-run clears it', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 2); // intent and point ok, clear fails
+    const steps: string[] = [];
+    const run = () =>
+      transferRegistryKey({
+        kv: kv.asKV(),
+        key: 'arb',
+        toOrg: 'other',
+        toLanguage: 'msa',
+        logger,
+        onStep: (s) => steps.push(s),
+      });
+    await expect(run()).rejects.toThrow();
+    expect(steps.at(-1)).toBe('clear_pending');
+    expect(kv.pending().arb).toBeDefined();
+    kv.failPutAfter.clear();
+    expect(await run()).toMatchObject({ ok: true });
+    expect(kv.pending().arb).toBeUndefined();
+  });
+
+  it('a stored language with a malformed published or code fails closed', async () => {
+    await save('jordan', arabic());
+    for (const bad of [{ published: 'true' }, { code: 7 }, { variant: 'x' }, { document: null }]) {
+      kv.store.set('jordan:languages', JSON.stringify({ languages: [{ ...arabic(), ...bad }] }));
+      await expect(save('other', arabic(), new Date(Date.now() + 600_000))).rejects.toBeInstanceOf(
+        RegistryUnavailableError
+      );
+    }
+    expect(kv.registry().arb?.org).toBe('jordan');
+  });
+
+  it('accepts a stored label of null (the validator has always allowed it)', async () => {
+    kv.store.set('jordan:languages', JSON.stringify({ languages: [{ ...arabic(), label: null }] }));
+    expect(await save('jordan', arabic({ name: 'other-lang', code: 'apc' }))).toEqual({ ok: true });
+  });
+});
+
 describe('isRegistryKey', () => {
   it('accepts codes and code-dcv only', () => {
     expect(isRegistryKey('arb')).toBe(true);
