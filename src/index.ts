@@ -1927,7 +1927,15 @@ app.post('/api/v1/admin/language-registry/:key/transfer', async (c) => {
     });
     const status = error instanceof RegistryUnavailableError ? 503 : 500;
     // prettier-ignore
-    return c.json({ error: `Transfer stopped at step '${step}'. Run it again to finish.`, failed_step: step }, status);
+    if (error instanceof RegistryUnavailableError && error.detail === 'target_changed') {
+      // Re-running would 404 or 400; finishing means transferring to a language that has the code.
+      // prettier-ignore
+      return c.json({ error: `The target language was deleted or its code changed during the transfer. Transfer ${key} to a language that has that code to finish (the code stays blocked until then).`, failed_step: step, code: 'transfer_target_changed' }, 409);
+    }
+    return c.json(
+      { error: `Transfer stopped at step '${step}'. Run it again to finish.`, failed_step: step },
+      status
+    );
   }
 });
 

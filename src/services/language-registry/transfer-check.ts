@@ -152,11 +152,13 @@ function unpublishCopies(
   let changed = false;
   for (const copy of list.languages) {
     const isTargetCopy = org === input.toOrg && copy.name === input.toLanguage;
-    if (isTargetCopy) {
+    // Only while it still has this transfer's code: a target recoded since
+    // step 2 must not be published here, past the 409 claim check.
+    if (isTargetCopy && languageRegistryKey(copy) === input.key) {
       // Never let a lagging read of the target's org undo step 2's publish.
       changed ||= copy.published !== true;
       copy.published = true;
-    } else if (names.has(copy.name) && heldKey(copy) === input.key) {
+    } else if (!isTargetCopy && names.has(copy.name) && heldKey(copy) === input.key) {
       copy.published = false;
       changed = true;
     }

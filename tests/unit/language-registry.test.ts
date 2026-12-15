@@ -609,6 +609,48 @@ describe('checkRegistry: claims in their grace period', () => {
   });
 });
 
+describe('same-org transfer whose target is recoded mid-way (George round 2)', () => {
+  it('does not republish the target under its new code', async () => {
+    await save('jordan', arabic(), new Date(Date.now() - 10 * 60 * 1000));
+    const list = kv.languages('jordan');
+    list.languages.push(arabic({ name: 'arabic-2', published: false }));
+    kv.store.set('jordan:languages', JSON.stringify(list));
+    await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'jordan',
+      toLanguage: 'arabic-2',
+      logger,
+      onStep: (step) => {
+        if (step !== 'point_registry') return;
+        const l = kv.languages('jordan');
+        l.languages = l.languages.map((x) =>
+          x.name === 'arabic-2' ? { ...x, code: 'apc', published: false } : x
+        );
+        kv.store.set('jordan:languages', JSON.stringify(l));
+      },
+    });
+    const target = kv.languages('jordan').languages.find((l) => l.name === 'arabic-2');
+    expect(target).toMatchObject({ code: 'apc', published: false });
+  });
+
+  it('a target deleted mid-transfer fails with detail target_changed', async () => {
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const error = await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (step) => {
+        if (step === 'record_intent') kv.seed('other');
+      },
+    }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RegistryUnavailableError);
+    expect((error as RegistryUnavailableError).detail).toBe('target_changed');
+  });
+});
+
 describe('isRegistryKey', () => {
   it('accepts codes and code-dcv only', () => {
     expect(isRegistryKey('arb')).toBe(true);
