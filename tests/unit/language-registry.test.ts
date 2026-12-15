@@ -610,12 +610,12 @@ describe('checkRegistry: claims in their grace period', () => {
 });
 
 describe('same-org transfer whose target is recoded mid-way (George round 2)', () => {
-  it('does not republish the target under its new code', async () => {
+  it('stops with target_changed before naming a recoded target the owner, and does not republish it', async () => {
     await save('jordan', arabic(), new Date(Date.now() - 10 * 60 * 1000));
     const list = kv.languages('jordan');
     list.languages.push(arabic({ name: 'arabic-2', published: false }));
     kv.store.set('jordan:languages', JSON.stringify(list));
-    await transferRegistryKey({
+    const error = await transferRegistryKey({
       kv: kv.asKV(),
       key: 'arb',
       toOrg: 'jordan',
@@ -629,7 +629,9 @@ describe('same-org transfer whose target is recoded mid-way (George round 2)', (
         );
         kv.store.set('jordan:languages', JSON.stringify(l));
       },
-    });
+    }).catch((e: unknown) => e);
+    expect((error as RegistryUnavailableError).detail).toBe('target_changed');
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan', language: 'arabic' });
     const target = kv.languages('jordan').languages.find((l) => l.name === 'arabic-2');
     expect(target).toMatchObject({ code: 'apc', published: false });
   });
@@ -648,6 +650,53 @@ describe('same-org transfer whose target is recoded mid-way (George round 2)', (
     }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(RegistryUnavailableError);
     expect((error as RegistryUnavailableError).detail).toBe('target_changed');
+  });
+});
+
+describe('a 429 retry re-reads the org list (George round 3)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('an edit that caused the 429 survives the transfer retry', async () => {
+    kv.seed('other', arabic({ name: 'msa', published: false }), { name: 'notes', document: 'v1' });
+    // The first put of the list answers 429; an admin save lands during the wait.
+    kv.rateLimited.set('other:languages', 1);
+    const pending = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    const l = kv.languages('other');
+    l.languages = l.languages.map((x) => (x.name === 'notes' ? { ...x, document: 'v2' } : x));
+    kv.store.set('other:languages', JSON.stringify(l));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await pending).toMatchObject({ ok: true });
+    const list = kv.languages('other').languages;
+    expect(list.find((x) => x.name === 'notes')?.document).toBe('v2');
+    expect(list.find((x) => x.name === 'msa')?.published).toBe(true);
+  });
+
+  it('a save keeps another language added to the org after its read', async () => {
+    kv.seed('jordan', { name: 'notes', document: 'v1' });
+    const orgLanguages = kv.languages('jordan');
+    orgLanguages.languages.push(arabic());
+    // Another admin adds a language between this request's read and its write.
+    const l = kv.languages('jordan');
+    l.languages.push({ name: 'added', document: 'meanwhile' });
+    kv.store.set('jordan:languages', JSON.stringify(l));
+    await persistLanguageSave({
+      kv: kv.asKV(),
+      org: 'jordan',
+      orgLanguages,
+      before: undefined,
+      after: arabic(),
+      logger,
+    });
+    const names = kv.languages('jordan').languages.map((x) => x.name);
+    expect(names).toEqual(expect.arrayContaining(['notes', 'added', 'arabic']));
   });
 });
 

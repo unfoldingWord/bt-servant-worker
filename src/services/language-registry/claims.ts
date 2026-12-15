@@ -30,7 +30,7 @@ import {
   readOrgLanguagesStrict,
   readRegistryStrict,
   RegistryEntry,
-  writeOrgLanguages,
+  patchOrgLanguages,
   writeRegistry,
 } from './store.js';
 
@@ -197,9 +197,23 @@ export async function releaseKey(
 }
 
 /** Write the org's list; on failure give back a key this save newly claimed, then rethrow. */
+/**
+ * Put the saved language into a FRESH read of the org's list (every attempt,
+ * including 429 retries), so a save of another language in this org that
+ * landed after this request's read, or during the registry claim, is kept.
+ */
+function putSavedLanguage(input: SaveInput): (list: OrgLanguages) => boolean {
+  return (list) => {
+    const idx = list.languages.findIndex((l) => l.name === input.after.name);
+    if (idx >= 0) list.languages.splice(idx, 1, input.after);
+    else list.languages.push(input.after);
+    return true;
+  };
+}
+
 async function writeListOrRollback(input: SaveInput, newKey: string | null, claimed: boolean) {
   try {
-    await writeOrgLanguages(input.kv, input.org, input.orgLanguages, input.logger);
+    await patchOrgLanguages(input.kv, input.org, putSavedLanguage(input), input.logger);
   } catch (error) {
     input.logger.error('language_save_list_write_failed', error, {
       org: input.org,

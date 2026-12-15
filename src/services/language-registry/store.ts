@@ -138,21 +138,25 @@ function isRateLimited(error: unknown): boolean {
 }
 
 /**
- * `kv.put`, retried (after just over a second, up to 3 times) when KV answers
- * 429 for writing the same key too often. A transfer writes the registry key
- * several times within a second. Each retry is logged; any other error, or a
+ * `kv.put` of the value `makeValue` builds, retried (after just over a second,
+ * up to 3 times) when KV answers 429 for writing the same key too often.
+ * `makeValue` runs again for EVERY attempt, so a caller that re-reads inside
+ * it never re-sends a body from before the write that caused the 429. It may
+ * return null to skip the write. Each retry is logged; any other error, or a
  * 429 after the last retry, is thrown.
  */
 async function putWithRetry(
   kv: KVNamespace,
   key: string,
-  value: string,
+  makeValue: () => Promise<string | null>,
   logger: RequestLogger
-): Promise<void> {
+): Promise<boolean> {
   for (let attempt = 0; ; attempt++) {
+    const value = await makeValue();
+    if (value === null) return false;
     try {
       await kv.put(key, value);
-      return;
+      return true;
     } catch (error) {
       if (!isRateLimited(error) || attempt >= KV_RATE_LIMIT_RETRIES) throw error;
       logger.warn('kv_write_rate_limited_retry', {
@@ -176,7 +180,9 @@ export async function writeRegistry(
     entries: Object.fromEntries(registry.entries),
     ...(pending.length > 0 ? { pending: Object.fromEntries(pending) } : {}),
   };
-  await putWithRetry(kv, LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(stored), logger);
+  const body = JSON.stringify(stored);
+  // The registry blob is the accepted last-write-wins case (#487 decision 1).
+  await putWithRetry(kv, LANGUAGE_REGISTRY_KV_KEY, async () => body, logger);
 }
 
 const optional = (v: unknown, type: 'string' | 'boolean') => v === undefined || typeof v === type;
@@ -214,7 +220,33 @@ export async function writeOrgLanguages(
   orgLanguages: OrgLanguages,
   logger: RequestLogger
 ): Promise<void> {
-  await putWithRetry(kv, `${org}:languages`, JSON.stringify(orgLanguages), logger);
+  const body = JSON.stringify(orgLanguages);
+  await putWithRetry(kv, `${org}:languages`, async () => body, logger);
+}
+
+/**
+ * Change an org's language list without writing back a stale copy: every
+ * attempt, including each 429 retry, re-reads the list strictly and applies
+ * `patch` to that fresh copy. `patch` returns false to skip the write (nothing
+ * to change) and may throw to stop. Returns the list as written, or null when
+ * nothing was written. An org list holds every language of the org, so a
+ * write built from an older read would undo any admin save made since.
+ */
+export async function patchOrgLanguages(
+  kv: KVNamespace,
+  org: string,
+  patch: (list: OrgLanguages) => boolean,
+  logger: RequestLogger
+): Promise<OrgLanguages | null> {
+  let written: OrgLanguages | null = null;
+  const makeValue = async () => {
+    const list = await readOrgLanguagesStrict(kv, org);
+    if (!patch(list)) return null;
+    written = list;
+    return JSON.stringify(list);
+  };
+  const wrote = await putWithRetry(kv, `${org}:languages`, makeValue, logger);
+  return wrote ? written : null;
 }
 
 /** The registry key a language holds: only a PUBLISHED language with a code holds one. */

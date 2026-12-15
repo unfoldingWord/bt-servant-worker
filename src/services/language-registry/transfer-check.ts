@@ -20,7 +20,7 @@ import {
   RegistryEntry,
   RegistryUnavailableError,
   RegistryOwner,
-  writeOrgLanguages,
+  patchOrgLanguages,
   writeRegistry,
 } from './store.js';
 
@@ -135,10 +135,9 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
     byOrg.set(org, (byOrg.get(org) ?? new Set()).add(language));
   }
   for (const [org, names] of byOrg) {
-    const list = await readOrgLanguagesStrict(input.kv, org);
-    if (!unpublishCopies(input, org, list, names)) continue;
     input.onStep?.('unpublish_previous');
-    await writeOrgLanguages(input.kv, org, list, input.logger);
+    // prettier-ignore
+    await patchOrgLanguages(input.kv, org, (list) => unpublishCopies(input, org, list, names), input.logger);
   }
 }
 
@@ -225,7 +224,19 @@ async function clearPending(input: TransferInput, state: TransferState): Promise
  */
 async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('publish_target');
-  const list = await readOrgLanguagesStrict(input.kv, input.toOrg);
+  const patch = (list: OrgLanguages) => {
+    const target = currentTarget(input, list);
+    state.toList = list;
+    state.target = target;
+    if (target.published === true) return false;
+    target.published = true;
+    return true;
+  };
+  await patchOrgLanguages(input.kv, input.toOrg, patch, input.logger);
+}
+
+/** The target in a fresh list; throws `target_changed` if it is gone or recoded. */
+function currentTarget(input: TransferInput, list: OrgLanguages): Language {
   const target = list.languages.find((l) => l.name === input.toLanguage);
   if (!target || languageRegistryKey(target) !== input.key) {
     throw new RegistryUnavailableError(
@@ -233,11 +244,7 @@ async function publishTarget(input: TransferInput, state: TransferState): Promis
       'target_changed'
     );
   }
-  state.toList = list;
-  state.target = target;
-  if (target.published === true) return;
-  target.published = true;
-  await writeOrgLanguages(input.kv, input.toOrg, list, input.logger);
+  return target;
 }
 
 /**
@@ -245,8 +252,11 @@ async function publishTarget(input: TransferInput, state: TransferState): Promis
  * the claim grace covers the target's publish.
  */
 async function pointRegistry(input: TransferInput, state: TransferState): Promise<RegistryEntry> {
-  const entry = entryFor(input.toOrg, state.target, input.now ?? new Date());
   input.onStep?.('point_registry');
+  // Re-check the target right before naming it the owner, so a target recoded
+  // since step 2 stops the transfer instead of becoming a fresh owner entry.
+  const target = currentTarget(input, await readOrgLanguagesStrict(input.kv, input.toOrg));
+  const entry = entryFor(input.toOrg, target, input.now ?? new Date());
   state.registry.entries.set(input.key, entry);
   await writeRegistry(input.kv, state.registry, input.logger);
   return entry;
