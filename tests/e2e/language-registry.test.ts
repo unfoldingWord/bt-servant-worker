@@ -134,3 +134,24 @@ describe('language codes', () => {
     expect(body.codes).toContainEqual({ code: 'arb', name: 'Standard Arabic' });
   });
 });
+
+describe('reserved org id', () => {
+  it('refuses __language_registry__ as an org on the org routes, and the registry survives', async () => {
+    await putLanguage('test-org-487-res', 'aranadan', { code: 'aaf', published: true });
+    for (const [method, path] of [
+      ['GET', 'prompt-overrides'],
+      ['PUT', 'prompt-overrides'],
+      ['DELETE', 'prompt-overrides'],
+      ['GET', 'modes'],
+      ['PUT', 'languages/x'],
+    ] as const) {
+      const res = await SELF.fetch(`${ADMIN}/orgs/__language_registry__/${path}`, {
+        method,
+        headers: JSON_HEADERS,
+        ...(method === 'PUT' ? { body: JSON.stringify({ document: '# x' }) } : {}),
+      });
+      expect(res.status, `${method} ${path}`).toBe(400);
+    }
+    expect(await registryEntry('aaf')).toMatchObject({ org: 'test-org-487-res' });
+  });
+});

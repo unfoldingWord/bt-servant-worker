@@ -3,8 +3,9 @@
  *
  * One KV key in PROMPT_OVERRIDES, `__language_registry__`, maps a registry key
  * ("arb", or "ind-dcv" with a variant) to the one org language that owns it.
- * Org language lists live at `${org}:languages`, which always contain a colon,
- * so the registry key can never collide with an org's key.
+ * Org prompt overrides are stored in the same namespace under the bare org
+ * id, so `__language_registry__` is a reserved org id: a middleware on
+ * `/api/v1/admin/orgs/:org/*` refuses it before any route touches KV.
  *
  * Reads on the WRITE path are strict: a KV error or a malformed value throws
  * `RegistryUnavailableError` and the route answers 503. Treating a failed read

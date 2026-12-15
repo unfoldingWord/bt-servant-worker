@@ -34,6 +34,7 @@ import {
   releaseDeletedLanguage,
 } from './services/language-registry/claims.js';
 import {
+  LANGUAGE_REGISTRY_KV_KEY,
   readRegistryStrict,
   RegistryUnavailableError,
   writeOrgLanguages,
@@ -685,6 +686,17 @@ app.use('/api/v1/admin/*', async (c, next) => {
     { error: 'This route requires the admin API key', code: 'admin_key_required' },
     403
   );
+});
+
+// #487: the language registry lives in PROMPT_OVERRIDES under
+// `__language_registry__`, and org prompt overrides are stored there under the
+// bare org id. An "org" with that id could read, overwrite or delete the
+// registry through the org routes, so it never reaches them.
+app.use('/api/v1/admin/orgs/:org/*', async (c, next) => {
+  if (c.req.param('org') === LANGUAGE_REGISTRY_KV_KEY) {
+    return c.json({ error: `Org id '${LANGUAGE_REGISTRY_KV_KEY}' is reserved` }, 400);
+  }
+  return next();
 });
 
 // Admin endpoints for MCP server management - now using KV directly.
