@@ -256,6 +256,13 @@ async function pointRegistry(input: TransferInput, state: TransferState): Promis
   // Re-check the target right before naming it the owner, so a target recoded
   // since step 2 stops the transfer instead of becoming a fresh owner entry.
   const target = currentTarget(input, await readOrgLanguagesStrict(input.kv, input.toOrg));
+  // The registry only ever names a published language.
+  if (target.published !== true) {
+    throw new RegistryUnavailableError(
+      `Language '${input.toLanguage}' of ${input.toOrg} was unpublished during the transfer`,
+      'target_changed'
+    );
+  }
   const entry = entryFor(input.toOrg, target, input.now ?? new Date());
   state.registry.entries.set(input.key, entry);
   await writeRegistry(input.kv, state.registry, input.logger);

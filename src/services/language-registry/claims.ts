@@ -30,6 +30,7 @@ import {
   readOrgLanguagesStrict,
   readRegistryStrict,
   RegistryEntry,
+  RegistryUnavailableError,
   patchOrgLanguages,
   writeRegistry,
 } from './store.js';
@@ -196,24 +197,75 @@ export async function releaseKey(
   }
 }
 
-/** Write the org's list; on failure give back a key this save newly claimed, then rethrow. */
 /**
- * Put the saved language into a FRESH read of the org's list (every attempt,
- * including 429 retries), so a save of another language in this org that
- * landed after this request's read, or during the registry claim, is kept.
+ * The fresh row with only this save's changes applied: `document` always;
+ * `label`, `published`, `code` and `variant` only where this save changed
+ * them (they differ from `before`). Cleared fields are dropped.
  */
-function putSavedLanguage(input: SaveInput): (list: OrgLanguages) => boolean {
+function applySave(fresh: Language, input: SaveInput): Language {
+  const a = input.after;
+  const b: Partial<Language> = input.before ?? {};
+  const merged = {
+    ...fresh,
+    document: a.document,
+    ...(a.label !== b.label ? { label: a.label } : {}),
+    ...(a.published !== b.published ? { published: a.published } : {}),
+    ...(a.code !== b.code ? { code: a.code } : {}),
+    ...(a.variant !== b.variant ? { variant: a.variant } : {}),
+  };
+  return Object.fromEntries(
+    Object.entries(merged).filter(([, value]) => value !== undefined)
+  ) as unknown as Language;
+}
+
+/** True when this save changed `published`, `code` or `variant` (what holds a registry key). */
+function changesHolding(input: SaveInput): boolean {
+  const a = input.after;
+  const b: Partial<Language> = input.before ?? {};
+  return a.published !== b.published || a.code !== b.code || a.variant !== b.variant;
+}
+
+/** The save cannot be applied to the list as it is now; nothing is written. */
+function changedDuringSave(input: SaveInput): RegistryUnavailableError {
+  return new RegistryUnavailableError(
+    `Language '${input.after.name}' of ${input.org} changed during the save`,
+    'language_changed'
+  );
+}
+
+/**
+ * Apply the save to a FRESH read of the org's list (every attempt, including
+ * 429 retries). Siblings saved meanwhile are kept, and so are fields of this
+ * language another writer changed meanwhile that this save did not change (a
+ * transfer's `published`, say). If the language was deleted or created
+ * meanwhile, or the result would hold a different registry key than the one
+ * this save settled, nothing is written and the save fails (the caller rolls
+ * back its claim).
+ */
+function putSavedLanguage(
+  input: SaveInput,
+  newKey: string | null
+): (list: OrgLanguages) => boolean {
   return (list) => {
     const idx = list.languages.findIndex((l) => l.name === input.after.name);
-    if (idx >= 0) list.languages.splice(idx, 1, input.after);
-    else list.languages.push(input.after);
+    if (idx >= 0 !== (input.before !== undefined)) throw changedDuringSave(input);
+    if (idx < 0) {
+      list.languages.push(input.after);
+      return true;
+    }
+    const [fresh] = list.languages.slice(idx, idx + 1);
+    const row = applySave(fresh!, input);
+    // Only a save that changed what holds a key settled one; check it still matches.
+    if (changesHolding(input) && heldKey(row) !== newKey) throw changedDuringSave(input);
+    list.languages.splice(idx, 1, row);
     return true;
   };
 }
 
+/** Write the org's list; on failure give back a key this save newly claimed, then rethrow. */
 async function writeListOrRollback(input: SaveInput, newKey: string | null, claimed: boolean) {
   try {
-    await patchOrgLanguages(input.kv, input.org, putSavedLanguage(input), input.logger);
+    await patchOrgLanguages(input.kv, input.org, putSavedLanguage(input, newKey), input.logger);
   } catch (error) {
     input.logger.error('language_save_list_write_failed', error, {
       org: input.org,

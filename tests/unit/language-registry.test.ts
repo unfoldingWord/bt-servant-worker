@@ -723,6 +723,95 @@ describe('language delete re-reads on every write attempt (George round 4)', () 
   });
 });
 
+describe('a save applies only its own changes to the fresh row (George round 5)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** Start a document-only save of `msa`, let `meanwhile` run during its 429 wait. */
+  async function docSaveAcross429(meanwhile: (row: Language) => Language) {
+    kv.seed('other', arabic({ name: 'msa', published: false, document: 'v1' }));
+    const orgLanguages = kv.languages('other');
+    const before = orgLanguages.languages[0];
+    const after = { ...before!, document: 'v2' };
+    orgLanguages.languages.splice(0, 1, after);
+    kv.rateLimited.set('other:languages', 1);
+    const pending = persistLanguageSave({
+      kv: kv.asKV(),
+      org: 'other',
+      orgLanguages,
+      before,
+      after,
+      logger,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    const l = kv.languages('other');
+    l.languages = l.languages.map((x) => (x.name === 'msa' ? meanwhile(x) : x));
+    kv.store.set('other:languages', JSON.stringify(l));
+    await vi.advanceTimersByTimeAsync(5000);
+    return pending;
+  }
+
+  it('keeps a publish made during the save (e.g. by a transfer) and the new document', async () => {
+    expect(await docSaveAcross429((x) => ({ ...x, published: true }))).toEqual({ ok: true });
+    expect(kv.languages('other').languages[0]).toMatchObject({ document: 'v2', published: true });
+  });
+
+  it('keeps a code change made during the save and the new document', async () => {
+    expect(await docSaveAcross429((x) => ({ ...x, code: 'apc' }))).toEqual({ ok: true });
+    expect(kv.languages('other').languages[0]).toMatchObject({ document: 'v2', code: 'apc' });
+  });
+});
+
+describe('a publish whose row changes during the save', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('a publish whose row was recoded meanwhile fails and gives its claim back', async () => {
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const orgLanguages = kv.languages('other');
+    const before = orgLanguages.languages[0];
+    const after = { ...before!, published: true };
+    orgLanguages.languages.splice(0, 1, after);
+    kv.rateLimited.set('other:languages', 1);
+    const pending = persistLanguageSave({
+      kv: kv.asKV(),
+      org: 'other',
+      orgLanguages,
+      before,
+      after,
+      logger,
+    });
+    const settled = pending.catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(10);
+    const l = kv.languages('other');
+    l.languages = l.languages.map((x) => (x.name === 'msa' ? { ...x, code: 'apc' } : x));
+    kv.store.set('other:languages', JSON.stringify(l));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(((await settled) as RegistryUnavailableError).detail).toBe('language_changed');
+    expect(kv.registry().arb).toBeUndefined();
+    expect(kv.languages('other').languages[0]).toMatchObject({ code: 'apc', published: false });
+  });
+});
+
+describe('pointRegistry refuses an unpublished target', () => {
+  it('stops with target_changed when the target is unpublished before the point write', async () => {
+    await save('jordan', arabic(), new Date(Date.now() - 10 * 60 * 1000));
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const error = await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (step) => {
+        if (step === 'point_registry') kv.seed('other', arabic({ name: 'msa', published: false }));
+      },
+    }).catch((e: unknown) => e);
+    expect((error as RegistryUnavailableError).detail).toBe('target_changed');
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan' });
+  });
+});
+
 describe('isRegistryKey', () => {
   it('accepts codes and code-dcv only', () => {
     expect(isRegistryKey('arb')).toBe(true);

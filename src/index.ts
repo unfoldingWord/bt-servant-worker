@@ -1719,6 +1719,11 @@ async function saveLanguage(
       body: { org, language: result.savedLanguage, message: 'Language saved' },
     };
   } catch (error) {
+    if (error instanceof RegistryUnavailableError && error.detail === 'language_changed') {
+      logger.warn('admin_action', { action: 'upsert_language', org, rejected: 'language_changed' });
+      // prettier-ignore
+      return { status: 409, body: { code: 'language_changed', error: 'This language was changed by someone else during the save; nothing was saved. Reload it and try again.' } };
+    }
     if (error instanceof RegistryUnavailableError) {
       logger.error('admin_action', error, { action: 'upsert_language', org, detail: error.detail });
       // prettier-ignore
