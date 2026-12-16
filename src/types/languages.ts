@@ -8,6 +8,8 @@
  * slotted overrides.
  */
 
+import { isIndividualLanguageCode, isLanguageVariant } from '../utils/language-codes.js';
+import type { LanguageVariant } from '../utils/language-codes.js';
 import { stripControlChars } from './prompt-overrides.js';
 
 /** Maximum number of languages per org */
@@ -42,6 +44,15 @@ export interface Language {
    * Admin endpoints always return all languages regardless of this flag.
    */
   published?: boolean;
+  /**
+   * worker#487: ISO 639-3 code of an individual language (e.g. "arb"). Optional;
+   * a language without one works as before but stays out of the global
+   * language registry. On a PUT, `null` clears it and omitting it keeps the
+   * stored value.
+   */
+  code?: string;
+  /** worker#487: optional variant next to `code`. Only "dcv" for now; needs a code. */
+  variant?: LanguageVariant;
 }
 
 /**
@@ -113,6 +124,24 @@ function validateOptionalString(
   return null;
 }
 
+/**
+ * worker#487: validate the optional `code` (an individual ISO 639-3 code) and
+ * `variant` fields. `null` is accepted for both: it clears the stored value.
+ */
+function validateLanguageIdentity(obj: Record<string, unknown>): string | null {
+  const { code, variant } = obj;
+  if (code !== undefined && code !== null) {
+    if (typeof code !== 'string') return 'Language code must be a string';
+    if (!isIndividualLanguageCode(code)) {
+      return `Language code '${code}' is not an individual ISO 639-3 language code`;
+    }
+  }
+  if (variant !== undefined && variant !== null && !isLanguageVariant(variant)) {
+    return 'Language variant must be "dcv"';
+  }
+  return null;
+}
+
 /** Validate the required `document` field. */
 function validateLanguageDocument(value: unknown): string | null {
   if (value === undefined || value === null) {
@@ -139,6 +168,7 @@ export function validateLanguage(language: unknown): string | null {
     ('name' in obj ? validateLanguageName(obj.name) : null) ??
     validateOptionalString(obj, 'label', MAX_LANGUAGE_LABEL_LENGTH) ??
     validateOptionalBoolean(obj, 'published') ??
+    validateLanguageIdentity(obj) ??
     validateLanguageDocument(obj.document);
   if (scalarError) return scalarError;
 
@@ -239,4 +269,46 @@ export function resolveEffectiveLanguage(
     languageDocument: lang.document,
     reason: 'ok',
   };
+}
+
+// ─── Identity (worker#487) ───────────────────────────────────────────────────
+
+/** The code and variant a saved language ends up with. */
+export interface LanguageIdentity {
+  code?: string;
+  variant?: LanguageVariant;
+}
+
+/**
+ * The `code` and `variant` a save stores, from the incoming body and the
+ * stored language (if any). A field the body omits keeps its stored value, so
+ * a document-only save never drops them; `null` clears. Clearing the code
+ * also clears the variant. A variant without a code is refused.
+ */
+export function resolveLanguageIdentity(
+  existing: Language | undefined,
+  incoming: Record<string, unknown>
+): { ok: true; identity: LanguageIdentity } | { ok: false; error: string } {
+  const code = 'code' in incoming ? (incoming.code as string | null) : existing?.code;
+  const variant =
+    'variant' in incoming ? (incoming.variant as LanguageVariant | null) : existing?.variant;
+  if (!code && 'variant' in incoming && incoming.variant) {
+    return { ok: false, error: 'Language variant requires a language code' };
+  }
+  return { ok: true, identity: identityOf(code, variant) };
+}
+
+/** Drop empty fields; a variant only rides along with a code. */
+function identityOf(
+  code: string | null | undefined,
+  variant: LanguageVariant | null | undefined
+): LanguageIdentity {
+  if (!code) return {};
+  return variant ? { code, variant } : { code };
+}
+
+/** The registry key of an identity: "arb", or "ind-dcv" with a variant. */
+export function languageRegistryKey(identity: LanguageIdentity): string | null {
+  if (!identity.code) return null;
+  return identity.variant ? `${identity.code}-${identity.variant}` : identity.code;
 }

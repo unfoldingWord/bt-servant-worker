@@ -30,9 +30,29 @@ import {
   validatePromptOverrides,
 } from './types/prompt-overrides.js';
 import {
+  persistLanguageSave,
+  releaseDeletedLanguage,
+} from './services/language-registry/claims.js';
+import {
+  LANGUAGE_REGISTRY_KV_KEY,
+  patchOrgLanguages,
+  readOrgLanguagesStrict,
+  readRegistryStrict,
+  RegistryUnavailableError,
+} from './services/language-registry/store.js';
+import {
+  checkRegistry,
+  isRegistryKey,
+  transferRegistryKey,
+  TransferStep,
+} from './services/language-registry/transfer-check.js';
+import { listLanguageCodes } from './utils/language-codes.js';
+import {
   Language,
+  LanguageIdentity,
   MAX_LANGUAGES_PER_ORG,
   OrgLanguages,
+  resolveLanguageIdentity,
   sanitizeLanguageDocument,
   validateDefaultLanguageUpdate,
   validateLanguage,
@@ -667,6 +687,17 @@ app.use('/api/v1/admin/*', async (c, next) => {
     { error: 'This route requires the admin API key', code: 'admin_key_required' },
     403
   );
+});
+
+// #487: the language registry lives in PROMPT_OVERRIDES under
+// `__language_registry__`, and org prompt overrides are stored there under the
+// bare org id. An "org" with that id could read, overwrite or delete the
+// registry through the org routes, so it never reaches them.
+app.use('/api/v1/admin/orgs/:org/*', async (c, next) => {
+  if (c.req.param('org') === LANGUAGE_REGISTRY_KV_KEY) {
+    return c.json({ error: `Org id '${LANGUAGE_REGISTRY_KV_KEY}' is reserved` }, 400);
+  }
+  return next();
 });
 
 // Admin endpoints for MCP server management - now using KV directly.
@@ -1642,91 +1673,119 @@ app.put('/api/v1/admin/orgs/:org/languages/:languageName', async (c) => {
     return c.json({ error: languageError }, 400);
   }
 
+  const saved = await saveLanguage(c.env.PROMPT_OVERRIDES, org, languageInput as Language, logger);
+  return c.json(saved.body, saved.status);
+});
+
+/**
+ * Store one language PUT: read-modify-write of the org's list plus its #487
+ * registry claim. Returns the response to send.
+ */
+async function saveLanguage(
+  kv: KVNamespace,
+  org: string,
+  languageInput: Language,
+  logger: RequestLogger
+): Promise<{ status: 200 | 400 | 409 | 500 | 503; body: object }> {
   try {
     // NOTE: This read-modify-write pattern can race with concurrent requests (last write wins).
     // This is acceptable for admin endpoints which are low-volume and authenticated.
-    const orgLanguages = (await c.env.PROMPT_OVERRIDES.get<OrgLanguages>(
-      `${org}:languages`,
-      'json'
-    )) ?? {
-      languages: [],
-    };
+    // #487: strict read, so a malformed stored identity fails closed (503)
+    // instead of feeding the registry's ownership decisions.
+    const orgLanguages = await readOrgLanguagesStrict(kv, org);
+    const before = orgLanguages.languages.find((l) => l.name === languageInput.name);
+    const result = upsertLanguage(orgLanguages, languageInput, org, logger);
+    if (!result.ok) return { status: 400, body: { error: result.error } };
 
-    const result = upsertLanguage(orgLanguages, languageInput as Language, org, logger);
-    if (!result.ok) {
-      return c.json({ error: result.error }, 400);
+    // #487: claims/releases the language's registry key around the list write.
+    // prettier-ignore
+    const outcome = await persistLanguageSave({ kv, org, orgLanguages, before, after: result.savedLanguage, logger });
+    if (!outcome.ok) {
+      // prettier-ignore
+      logger.warn('admin_action', { action: 'upsert_language', org, language_name: languageInput.name, rejected: outcome.conflict.code, owner_org: outcome.conflict.owner_org });
+      return { status: 409, body: outcome.conflict };
     }
-
-    await c.env.PROMPT_OVERRIDES.put(`${org}:languages`, JSON.stringify(orgLanguages));
     logger.log('admin_action', {
       action: 'upsert_language',
       org,
-      language_name: languageName,
+      language_name: languageInput.name,
       language_count: orgLanguages.languages.length,
       published: result.savedLanguage.published === true,
       document_length: result.savedLanguage.document.length,
+      code: result.savedLanguage.code ?? null,
     });
-    return c.json({ org, language: result.savedLanguage, message: 'Language saved' });
+    return {
+      status: 200,
+      body: { org, language: result.savedLanguage, message: 'Language saved' },
+    };
   } catch (error) {
+    if (error instanceof RegistryUnavailableError && error.detail === 'language_changed') {
+      logger.warn('admin_action', { action: 'upsert_language', org, rejected: 'language_changed' });
+      // prettier-ignore
+      return { status: 409, body: { code: 'language_changed', error: 'This language was changed by someone else during the save; nothing was saved. Reload it and try again.' } };
+    }
+    if (error instanceof RegistryUnavailableError) {
+      logger.error('admin_action', error, { action: 'upsert_language', org, detail: error.detail });
+      // prettier-ignore
+      return { status: 503, body: { error: 'Language registry is unavailable; nothing was saved. Try again.' } };
+    }
     logger.error('admin_action', error, { action: 'upsert_language', org });
-    return c.json({ error: 'Failed to save language to storage' }, 500);
+    return { status: 500, body: { error: 'Failed to save language to storage' } };
   }
-});
+}
 
 app.delete('/api/v1/admin/orgs/:org/languages/:languageName', async (c) => {
-  const org = c.req.param('org');
   const languageName = c.req.param('languageName');
-  const logger = c.get('logger');
-
   const nameError = validateLanguageName(languageName);
   if (nameError) {
     return c.json({ error: nameError }, 400);
   }
+  // prettier-ignore
+  const result = await deleteLanguage(c.env.PROMPT_OVERRIDES, c.req.param('org'), languageName, c.get('logger'));
+  return c.json(result.body, result.status);
+});
 
+/**
+ * Delete one language. #487: the org list is patched through a fresh read on
+ * every write attempt (including 429 retries), so only this language is
+ * removed and a concurrent save to another language of the org is kept. The
+ * registry key is released from the copy actually removed, after the list.
+ */
+export async function deleteLanguage(
+  kv: KVNamespace,
+  org: string,
+  languageName: string,
+  logger: RequestLogger
+): Promise<{ status: 200 | 409 | 500 | 503; body: object }> {
+  let removed: Language | undefined;
+  let isDefault = false;
+  const patch = (list: OrgLanguages) => {
+    isDefault = list.defaultLanguage === languageName;
+    const idx = list.languages.findIndex((l) => l.name === languageName);
+    if (isDefault || idx < 0) return false;
+    [removed] = list.languages.splice(idx, 1);
+    return true;
+  };
   try {
-    const orgLanguages = (await c.env.PROMPT_OVERRIDES.get<OrgLanguages>(
-      `${org}:languages`,
-      'json'
-    )) ?? {
-      languages: [],
-    };
-
-    if (orgLanguages.defaultLanguage === languageName) {
-      logger.warn('admin_action', {
-        action: 'delete_language',
-        org,
-        language_name: languageName,
-        rejected: 'is_org_default',
-      });
-      return c.json(
-        {
-          error: `Language '${languageName}' is the org default language — unset or reassign the default first`,
-        },
-        409
-      );
+    const written = await patchOrgLanguages(kv, org, patch, logger);
+    if (isDefault) {
+      // prettier-ignore
+      logger.warn('admin_action', { action: 'delete_language', org, language_name: languageName, rejected: 'is_org_default' });
+      // prettier-ignore
+      return { status: 409, body: { error: `Language '${languageName}' is the org default language — unset or reassign the default first` } };
     }
-
-    const filtered = orgLanguages.languages.filter((l) => l.name !== languageName);
-    const removed = filtered.length !== orgLanguages.languages.length;
-
-    if (removed) {
-      orgLanguages.languages = filtered;
-      await c.env.PROMPT_OVERRIDES.put(`${org}:languages`, JSON.stringify(orgLanguages));
-    }
-
-    logger.log('admin_action', {
-      action: 'delete_language',
-      org,
-      language_name: languageName,
-      language_count: orgLanguages.languages.length,
-      already_absent: !removed,
-    });
-    return c.json({ org, languages: orgLanguages.languages, message: 'Language deleted' });
+    // list first, then release the key it held (a failure leaves a stale entry, logged)
+    if (removed) await releaseDeletedLanguage(kv, org, removed, logger);
+    const languages = (written ?? (await readOrgLanguagesStrict(kv, org))).languages;
+    // prettier-ignore
+    logger.log('admin_action', { action: 'delete_language', org, language_name: languageName, language_count: languages.length, already_absent: !removed });
+    return { status: 200, body: { org, languages, message: 'Language deleted' } };
   } catch (error) {
     logger.error('admin_action', error, { action: 'delete_language', org });
-    return c.json({ error: 'Failed to delete language from storage' }, 500);
+    const status = error instanceof RegistryUnavailableError ? 503 : 500;
+    return { status, body: { error: 'Failed to delete language from storage' } };
   }
-});
+}
 
 // Org default language (worker#356): the chat-time fallback when a turn has
 // no `@`-trigger and no per-user persisted selection. A sibling route rather
@@ -1800,6 +1859,95 @@ app.put('/api/v1/admin/orgs/:org/languages-default', async (c) => {
     return c.json({ error: 'Failed to save default language to storage' }, 500);
   }
 });
+
+// ─── Global language registry (worker#487) ───────────────────────────────────
+// Org-less admin routes: the code list the portal's picker uses, the registry
+// (with an optional check report), and the super-admin transfer. The portal
+// BFF restricts transfer to super admins; the worker cannot tell them apart.
+
+app.get('/api/v1/admin/language-codes', (c) => {
+  const { sourceDate, codes } = listLanguageCodes();
+  c.get('logger').log('admin_action', { action: 'list_language_codes', count: codes.length });
+  return c.json({ source: 'SIL ISO 639-3 (individual languages)', source_date: sourceDate, codes });
+});
+
+app.get('/api/v1/admin/language-registry', async (c) => {
+  const logger = c.get('logger');
+  const check = c.req.query('check') === 'true';
+  try {
+    const registry = await readRegistryStrict(c.env.PROMPT_OVERRIDES);
+    const entries = [...registry.entries].map(([key, entry]) => ({ key, ...entry }));
+    const report = check ? await checkRegistry(c.env.PROMPT_OVERRIDES) : null;
+    // prettier-ignore
+    logger.log('admin_action', { action: 'list_language_registry', count: entries.length, check, problem_count: report?.problems.length ?? null });
+    return c.json({
+      entries,
+      ...(report ? { problems: report.problems, scanned_orgs: report.scannedOrgs } : {}),
+    });
+  } catch (error) {
+    // prettier-ignore
+    logger.error('admin_action', error, { action: 'list_language_registry', check, detail: error instanceof RegistryUnavailableError ? error.detail : undefined });
+    return c.json({ error: 'Failed to read the language registry' }, 503);
+  }
+});
+
+app.post('/api/v1/admin/language-registry/:key/transfer', async (c) => {
+  const key = c.req.param('key');
+  const logger = c.get('logger');
+  if (!isRegistryKey(key)) {
+    return c.json(
+      {
+        error: `'${key}' is not a registry key (an individual ISO 639-3 code, optionally with -dcv)`,
+      },
+      400
+    );
+  }
+  const parsed = await readJsonBody(c.req.raw, logger, { action: 'transfer_language_key', key });
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const target = parseTransferTarget(parsed.body);
+  if (!target) {
+    return c.json({ error: 'Body must be {"to_org": string, "to_language": language slug}' }, 400);
+  }
+  let step: TransferStep | 'read' = 'read';
+  try {
+    // prettier-ignore
+    const outcome = await transferRegistryKey({ kv: c.env.PROMPT_OVERRIDES, key, toOrg: target.toOrg, toLanguage: target.toLanguage, logger, onStep: (s) => { step = s; } });
+    if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status);
+    return c.json({
+      key,
+      entry: outcome.entry,
+      previous_owner: outcome.previous,
+      message: 'Language code transferred',
+    });
+  } catch (error) {
+    logger.error('admin_action', error, {
+      action: 'transfer_language_key',
+      key,
+      failed_step: step,
+    });
+    const status = error instanceof RegistryUnavailableError ? 503 : 500;
+    // prettier-ignore
+    if (error instanceof RegistryUnavailableError && error.detail === 'target_changed') {
+      // Re-running would 404 or 400; finishing means transferring to a language that has the code.
+      // prettier-ignore
+      return c.json({ error: `The target language was deleted or its code changed during the transfer. Transfer ${key} to a language that has that code to finish (the code stays blocked until then).`, failed_step: step, code: 'transfer_target_changed' }, 409);
+    }
+    return c.json(
+      { error: `Transfer stopped at step '${step}'. Run it again to finish.`, failed_step: step },
+      status
+    );
+  }
+});
+
+/** `{to_org, to_language}` from a transfer body, or null when malformed. */
+function parseTransferTarget(body: unknown): { toOrg: string; toLanguage: string } | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const { to_org: toOrg, to_language: toLanguage } = body as Record<string, unknown>;
+  if (typeof toOrg !== 'string' || toOrg.length === 0 || validateOrgNotReserved(toOrg)) return null;
+  if (toOrg === LANGUAGE_REGISTRY_KV_KEY) return null;
+  if (validateLanguageName(toLanguage) !== null) return null;
+  return { toOrg, toLanguage: toLanguage as string };
+}
 
 /**
  * Aggregated resource listing across the global MCP server pool (worker#257
@@ -2784,8 +2932,16 @@ export function retireMode(orgModes: OrgModes, fromSlug: string, forwardTo: unkn
   return { ok: true, savedMode: target };
 }
 
-/** Merge an incoming language with an existing one. Document is replaced wholesale. */
-function mergeExistingLanguage(existing: Language, incoming: Language): Language {
+/**
+ * Merge an incoming language with an existing one. Document is replaced wholesale.
+ * `identity` (worker#487 code/variant) is resolved by the caller, so a
+ * document-only save keeps the stored code.
+ */
+function mergeExistingLanguage(
+  existing: Language,
+  incoming: Language,
+  identity: LanguageIdentity
+): Language {
   // published is rebuilt explicitly: incoming wins if present (publish/unpublish action),
   // otherwise existing carries through. Mirrors mergeExistingMode semantics.
   const publishedResolved = incoming.published ?? existing.published;
@@ -2794,7 +2950,14 @@ function mergeExistingLanguage(existing: Language, incoming: Language): Language
     document: sanitizeLanguageDocument(incoming.document),
     ...((incoming.label ?? existing.label) ? { label: incoming.label ?? existing.label } : {}),
     ...(publishedResolved !== undefined ? { published: publishedResolved } : {}),
+    ...identity,
   };
+}
+
+/** A new language as stored: sanitized document, identity without nulls. */
+function buildNewLanguage(incoming: Language, identity: LanguageIdentity): Language {
+  const { code: _code, variant: _variant, ...rest } = incoming;
+  return { ...rest, document: sanitizeLanguageDocument(incoming.document), ...identity };
 }
 
 /**
@@ -2808,41 +2971,33 @@ export function upsertLanguage(
   logger?: ReturnType<typeof createRequestLogger>
 ): { ok: true; savedLanguage: Language } | { ok: false; error: string } {
   const existingIdx = orgLanguages.languages.findIndex((l) => l.name === languageInput.name);
-  if (existingIdx >= 0) {
-    const savedLanguage = mergeExistingLanguage(
-      orgLanguages.languages[existingIdx]!,
-      languageInput
-    );
-    logger?.log('admin_action', {
-      action: 'upsert_language_before',
-      org,
-      language_name: languageInput.name,
-      existing_document_length: orgLanguages.languages[existingIdx]!.document.length,
-      incoming_document_length: languageInput.document.length,
-    });
-    orgLanguages.languages.splice(existingIdx, 1, savedLanguage);
-    return { ok: true, savedLanguage };
-  }
-
-  if (orgLanguages.languages.length >= MAX_LANGUAGES_PER_ORG) {
+  const existing = existingIdx >= 0 ? orgLanguages.languages[existingIdx] : undefined;
+  const identity = resolveLanguageIdentity(
+    existing,
+    languageInput as unknown as Record<string, unknown>
+  );
+  if (!identity.ok) return identity;
+  if (!existing && orgLanguages.languages.length >= MAX_LANGUAGES_PER_ORG) {
     return {
       ok: false,
       error: `Cannot have more than ${MAX_LANGUAGES_PER_ORG} languages per org`,
     };
   }
-  const sanitized: Language = {
-    ...languageInput,
-    document: sanitizeLanguageDocument(languageInput.document),
-  };
   logger?.log('admin_action', {
     action: 'upsert_language_before',
     org,
     language_name: languageInput.name,
-    existing_document_length: null,
+    existing_document_length: existing ? existing.document.length : null,
     incoming_document_length: languageInput.document.length,
   });
-  orgLanguages.languages.push(sanitized);
-  return { ok: true, savedLanguage: sanitized };
+  if (existing) {
+    const savedLanguage = mergeExistingLanguage(existing, languageInput, identity.identity);
+    orgLanguages.languages.splice(existingIdx, 1, savedLanguage);
+    return { ok: true, savedLanguage };
+  }
+  const savedLanguage = buildNewLanguage(languageInput, identity.identity);
+  orgLanguages.languages.push(savedLanguage);
+  return { ok: true, savedLanguage };
 }
 
 /**

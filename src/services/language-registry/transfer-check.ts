@@ -1,0 +1,357 @@
+/**
+ * Super-admin registry operations (worker#487): transfer a key to another
+ * org's language, and the check report.
+ *
+ * Who may call these is decided by the portal BFF (super admins only), as for
+ * MCP delete: every portal call reaches the worker with the one admin key.
+ */
+import type { RequestLogger } from '../../utils/logger.js';
+import { isIndividualLanguageCode, isLanguageVariant } from '../../utils/language-codes.js';
+import { languageRegistryKey } from '../../types/languages.js';
+import type { Language, OrgLanguages } from '../../types/languages.js';
+import {
+  entryFor,
+  entryIsFresh,
+  heldKey,
+  LanguageRegistry,
+  pointsAt,
+  readOrgLanguagesStrict,
+  readRegistryStrict,
+  RegistryEntry,
+  RegistryUnavailableError,
+  RegistryOwner,
+  patchOrgLanguages,
+  writeRegistry,
+} from './store.js';
+
+/** True for "arb" or "ind-dcv": an individual code, optionally with a known variant. */
+export function isRegistryKey(key: string): boolean {
+  const [code, variant, ...rest] = key.split('-');
+  if (rest.length > 0 || !code || !isIndividualLanguageCode(code)) return false;
+  return variant === undefined || isLanguageVariant(variant);
+}
+
+export type TransferStep =
+  'record_intent' | 'publish_target' | 'point_registry' | 'unpublish_previous' | 'clear_pending';
+
+export type TransferOutcome =
+  | { ok: true; entry: RegistryEntry; previous: { org: string; language: string } | null }
+  | { ok: false; status: 400 | 404; error: string };
+
+interface TransferInput {
+  kv: KVNamespace;
+  key: string;
+  toOrg: string;
+  toLanguage: string;
+  logger: RequestLogger;
+  /** Called before each write, so a failure can name the step that failed. */
+  onStep?: (step: TransferStep) => void;
+  now?: Date;
+}
+
+/** Everything a transfer needs, read BEFORE any write. */
+interface TransferState {
+  toList: OrgLanguages;
+  target: Language;
+  registry: LanguageRegistry;
+  /** The owner the key is taken from now (or, on a re-run, the latest one). */
+  previous: RegistryOwner | null;
+  /** Every copy that must end up unpublished (never the target). */
+  pending: RegistryOwner[];
+  /**
+   * Language lists of the orgs in `pending`, keyed by org (shares `toList`).
+   * Read before any write so an unreadable list fails before intent is
+   * recorded; the writes re-read each list rather than reuse this snapshot.
+   */
+  lists: Map<string, OrgLanguages>;
+}
+
+function notFound(input: TransferInput): TransferOutcome {
+  return {
+    ok: false,
+    status: 404,
+    error: `Language '${input.toLanguage}' not found in ${input.toOrg}`,
+  };
+}
+
+const isTarget = (o: RegistryOwner, input: TransferInput) =>
+  o.org === input.toOrg && o.language === input.toLanguage;
+
+/**
+ * The copies to unpublish: every copy earlier unfinished transfers touched,
+ * plus the current owner. Deduplicated; never the target itself.
+ */
+function pendingOwners(registry: LanguageRegistry, input: TransferInput): RegistryOwner[] {
+  const entry = registry.entries.get(input.key);
+  const all = [
+    ...(registry.pending.get(input.key) ?? []),
+    ...(entry ? [{ org: entry.org, language: entry.language }] : []),
+  ];
+  const seen = new Set<string>();
+  return all.filter((o) => {
+    const id = `${o.org}\n${o.language}`;
+    if (isTarget(o, input) || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+/** Read the language list of every org in `pending`. */
+async function readPendingLists(
+  input: TransferInput,
+  pending: RegistryOwner[],
+  toList: OrgLanguages
+): Promise<Map<string, OrgLanguages>> {
+  const lists = new Map<string, OrgLanguages>([[input.toOrg, toList]]);
+  for (const { org } of pending) {
+    if (!lists.has(org)) lists.set(org, await readOrgLanguagesStrict(input.kv, org));
+  }
+  return lists;
+}
+
+async function readTransferState(input: TransferInput): Promise<TransferState | TransferOutcome> {
+  const toList = await readOrgLanguagesStrict(input.kv, input.toOrg);
+  const target = toList.languages.find((l) => l.name === input.toLanguage);
+  if (!target) return notFound(input);
+  if (languageRegistryKey(target) !== input.key) {
+    // prettier-ignore
+    return { ok: false, status: 400, error: `Language '${input.toLanguage}' does not have code ${input.key}; set its code first` };
+  }
+  const registry = await readRegistryStrict(input.kv);
+  const pending = pendingOwners(registry, input);
+  const lists = await readPendingLists(input, pending, toList);
+  return { toList, target, registry, previous: pending.at(-1) ?? null, pending, lists };
+}
+
+/**
+ * Unpublish every pending copy that still holds the key; they stay as drafts.
+ * Each org's list is re-read just before its write and only `published` is
+ * changed, so an admin save made since the transfer's first read (a document,
+ * a label, a new language) is not overwritten by that earlier snapshot.
+ */
+async function unpublishPending(input: TransferInput, state: TransferState): Promise<void> {
+  const byOrg = new Map<string, Set<string>>();
+  for (const { org, language } of state.pending) {
+    byOrg.set(org, (byOrg.get(org) ?? new Set()).add(language));
+  }
+  for (const [org, names] of byOrg) {
+    input.onStep?.('unpublish_previous');
+    // prettier-ignore
+    await patchOrgLanguages(input.kv, org, (list) => unpublishCopies(input, org, list, names), input.logger);
+  }
+}
+
+/** Set `published` (only) on a freshly read list; true when anything changed. */
+function unpublishCopies(
+  input: TransferInput,
+  org: string,
+  list: OrgLanguages,
+  names: Set<string>
+): boolean {
+  let changed = false;
+  for (const copy of list.languages) {
+    const isTargetCopy = org === input.toOrg && copy.name === input.toLanguage;
+    // Only while it still has this transfer's code: a target recoded since
+    // step 2 must not be published here, past the 409 claim check.
+    if (isTargetCopy && languageRegistryKey(copy) === input.key) {
+      // Never let a lagging read of the target's org undo step 2's publish.
+      changed ||= copy.published !== true;
+      copy.published = true;
+    } else if (!isTargetCopy && names.has(copy.name) && heldKey(copy) === input.key) {
+      copy.published = false;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Move `key` to `toOrg`'s `toLanguage`. Every read happens before any write.
+ * Then:
+ * 1. record the intent: the target and every copy to unpublish go into the
+ *    registry's `pending` list for the key, BEFORE anything is published;
+ * 2. publish the target;
+ * 3. point the registry at it;
+ * 4. unpublish every pending copy except the target;
+ * 5. clear `pending`. If that write fails the transfer reports it, because a
+ *    leftover list blocks other publishes of the key until a re-run clears it.
+ *
+ * The registry always names a published language, so no step leaves a stale
+ * entry for a normal publish to take over. Idempotent: a re-run, to the same
+ * target or another, finds every copy an unfinished transfer touched in
+ * `pending`, which ordinary saves, unpublishes and deletes never touch.
+ */
+export async function transferRegistryKey(input: TransferInput): Promise<TransferOutcome> {
+  const state = await readTransferState(input);
+  if ('ok' in state) return state;
+  await recordIntent(input, state);
+  await publishTarget(input, state);
+  const entry = await pointRegistry(input, state);
+  await unpublishPending(input, state);
+  await clearPending(input, state);
+  const { previous } = state;
+  // prettier-ignore
+  input.logger.log('language_registry_transferred', { key: input.key, to_org: input.toOrg, to_language: input.toLanguage, from_org: previous?.org ?? null, from_language: previous?.language ?? null, pending_count: state.pending.length });
+  return { ok: true, entry, previous };
+}
+
+/** Step 1: the target and every copy to unpublish, written before any publish. */
+async function recordIntent(input: TransferInput, state: TransferState): Promise<void> {
+  input.onStep?.('record_intent');
+  const target = { org: input.toOrg, language: input.toLanguage };
+  state.registry.pending.set(input.key, [...state.pending, target]);
+  await writeRegistry(input.kv, state.registry, input.logger);
+}
+
+/**
+ * Step 5: drop the finished cleanup list. A failure is thrown (the transfer
+ * reports step `clear_pending`): a leftover list blocks other orgs' publishes
+ * of the key, so the admin must re-run the transfer to clear it.
+ */
+async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
+  input.onStep?.('clear_pending');
+  state.registry.pending.delete(input.key);
+  await writeRegistry(input.kv, state.registry, input.logger);
+}
+
+/**
+ * Publish the target if it is still a draft. The target org's list is
+ * re-read just before the write and only `published` is changed, so a save
+ * made since the transfer's first read is kept. If the target was deleted or
+ * its code changed meanwhile, stop (503, "run it again"): the re-run answers
+ * 404 or 400 from a fresh read, and the registry never names a language that
+ * does not hold the key.
+ */
+async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
+  input.onStep?.('publish_target');
+  const patch = (list: OrgLanguages) => {
+    const target = currentTarget(input, list);
+    state.toList = list;
+    state.target = target;
+    if (target.published === true) return false;
+    target.published = true;
+    return true;
+  };
+  await patchOrgLanguages(input.kv, input.toOrg, patch, input.logger);
+}
+
+/** The target in a fresh list; throws `target_changed` if it is gone or recoded. */
+function currentTarget(input: TransferInput, list: OrgLanguages): Language {
+  const target = list.languages.find((l) => l.name === input.toLanguage);
+  if (!target || languageRegistryKey(target) !== input.key) {
+    throw new RegistryUnavailableError(
+      `Language '${input.toLanguage}' of ${input.toOrg} changed during the transfer`,
+      'target_changed'
+    );
+  }
+  return target;
+}
+
+/**
+ * Point the key at the target. Always rewritten, so `updatedAt` is fresh and
+ * the claim grace covers the target's publish.
+ */
+async function pointRegistry(input: TransferInput, state: TransferState): Promise<RegistryEntry> {
+  input.onStep?.('point_registry');
+  // Re-check the target right before naming it the owner, so a target recoded
+  // since step 2 stops the transfer instead of becoming a fresh owner entry.
+  const target = currentTarget(input, await readOrgLanguagesStrict(input.kv, input.toOrg));
+  // The registry only ever names a published language.
+  if (target.published !== true) {
+    throw new RegistryUnavailableError(
+      `Language '${input.toLanguage}' of ${input.toOrg} was unpublished during the transfer`,
+      'target_changed'
+    );
+  }
+  const entry = entryFor(input.toOrg, target, input.now ?? new Date());
+  state.registry.entries.set(input.key, entry);
+  await writeRegistry(input.kv, state.registry, input.logger);
+  return entry;
+}
+
+// ─── Check report ─────────────────────────────────────────────────────────────
+
+export type RegistryProblem =
+  | { problem: 'stale_entry'; key: string; org: string; language: string }
+  | { problem: 'missing_entry'; key: string; org: string; language: string }
+  | {
+      problem: 'other_owner';
+      key: string;
+      org: string;
+      language: string;
+      registry_org: string;
+      registry_language: string;
+    }
+  /** A transfer left cleanup undone; it blocks other publishes of the key until re-run. */
+  | { problem: 'unfinished_transfer'; key: string; owners: RegistryOwner[] };
+
+/** Every org that has a `${org}:languages` key. One admin-only scan. */
+async function listLanguageOrgs(kv: KVNamespace): Promise<string[]> {
+  const orgs: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await kv.list({ ...(cursor ? { cursor } : {}) });
+    for (const k of page.keys) {
+      if (k.name.endsWith(':languages')) orgs.push(k.name.slice(0, -':languages'.length));
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return orgs;
+}
+
+/** Problems for one org's published coded languages against the registry. */
+function orgProblems(
+  org: string,
+  languages: { name: string; key: string | null }[],
+  entries: Map<string, RegistryEntry>
+): RegistryProblem[] {
+  const problems: RegistryProblem[] = [];
+  for (const { name, key } of languages) {
+    if (!key) continue;
+    const entry = entries.get(key);
+    if (!entry) problems.push({ problem: 'missing_entry', key, org, language: name });
+    else if (!pointsAt(entry, org, name)) {
+      problems.push({
+        problem: 'other_owner',
+        key,
+        org,
+        language: name,
+        registry_org: entry.org,
+        registry_language: entry.language,
+      });
+    }
+  }
+  return problems;
+}
+
+/**
+ * The check report: registry entries whose target is not live, and published
+ * coded languages the registry does not name. Throws RegistryUnavailableError
+ * on a failed read (route: 503); a partial report would hide problems.
+ */
+export async function checkRegistry(
+  kv: KVNamespace
+): Promise<{ problems: RegistryProblem[]; scannedOrgs: number }> {
+  const registry = await readRegistryStrict(kv);
+  const orgs = await listLanguageOrgs(kv);
+  const held = new Map<string, Set<string>>();
+  const problems: RegistryProblem[] = [];
+  for (const org of orgs) {
+    const list = await readOrgLanguagesStrict(kv, org);
+    const languages = list.languages.map((l) => ({ name: l.name, key: heldKey(l) }));
+    held.set(org, new Set(languages.map((l) => `${l.name}\n${l.key}`)));
+    problems.push(...orgProblems(org, languages, registry.entries));
+  }
+  const now = new Date();
+  for (const [key, entry] of registry.entries) {
+    // A claim inside its grace period may still be writing its list.
+    if (entryIsFresh(entry, now)) continue;
+    if (!held.get(entry.org)?.has(`${entry.language}\n${key}`)) {
+      problems.push({ problem: 'stale_entry', key, org: entry.org, language: entry.language });
+    }
+  }
+  for (const [key, owners] of registry.pending) {
+    if (owners.length > 0) problems.push({ problem: 'unfinished_transfer', key, owners });
+  }
+  return { problems, scannedOrgs: orgs.length };
+}
