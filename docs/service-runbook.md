@@ -167,6 +167,20 @@ flowchart LR
 Solid lines are in the path of a user's message. Dotted lines are monitoring: if they
 break, users are not affected.
 
+**Choose the branch or tag every time you run a deploy workflow.** GitHub's "Run
+workflow" button starts on `develop`, the default branch of every repo here. `develop`
+is never the right choice for production:
+
+- Some workflows **skip the production deploy** on `develop` and still show a green run.
+  Nothing was restored. This applies to Baruch (section 4.2) and to the collector and
+  OpenObserve (section 4.5).
+- Some workflows have no rule and would **deploy `develop`'s unreleased code to
+  production**. This applies to the web client (section 4.2) and to the WhatsApp and
+  Telegram gateways (section 4.4).
+
+After every run, open it and confirm the production deploy job ran and passed, then
+run the service's health check again.
+
 ### 4.1 Engine (`bt-servant-worker`)
 
 - **Check:** <https://api.btservant.ai/health> returns `healthy` and a version.
@@ -192,9 +206,11 @@ break, users are not affected.
 
 Roll back the same way as the engine: Cloudflare dashboard → the worker → Deployments.
 
-Run the web client and Baruch workflows on `main`. Baruch's workflow skips the deploy on
-any other ref, including a `v*` tag. The web client's workflow has no rule; every
-production deploy of it so far ran on `main`.
+Run the web client and Baruch workflows on `main`: in "Run workflow", change the branch
+from `develop` to `main`. Baruch's workflow skips the deploy on any other ref, including
+`develop` and a `v*` tag, and the run still shows green. The web client's workflow has no
+rule, so it deploys whatever branch is selected; every production deploy of it so far ran
+on `main`.
 
 ### 4.3 Telemetry
 
@@ -216,6 +232,9 @@ in the same run as the engine.
 | Telegram | <https://bt-servant-telegram-gateway.unfoldingword.workers.dev/health> | Roll back in Cloudflare, or `bt-servant-telegram-gateway` → Actions → **deploy.yml** on `main`                                                                              |
 | Signal   | <https://bt-servant-signal-gateway.fly.dev/health>                     | `fly apps restart bt-servant-signal-gateway`, or `bt-servant-signal-gateway` → Actions → **deploy.yml** on a `v*` tag. It refuses a commit whose CI on `main` is not green. |
 
+For WhatsApp and Telegram, change the branch in "Run workflow" from `develop` to `main`.
+Their workflows have no rule and deploy whatever branch is selected.
+
 If a gateway's health check passes but messages still don't arrive, check the engine
 first (section 4.1), then the provider's own status (Meta, Telegram).
 
@@ -231,8 +250,15 @@ than one machine.
   **401**. That is the healthy answer: it is refusing a request with no token.
 - **Status and logs:** `fly status -a <app>` and `fly logs -a <app>`.
 - **Restart:** `fly apps restart <app>`.
-- **Redeploy:** `bt-servant-worker` → Actions → **deploy-collector.yml** or
-  **deploy-openobserve.yml**.
+- **Redeploy:** `bt-servant-worker` → Actions → **Deploy OTel Collector** or **Deploy
+  OpenObserve** → Run workflow → change the branch from `develop` to `main`. From a
+  terminal: `gh workflow run deploy-collector.yml --ref main` or
+  `gh workflow run deploy-openobserve.yml --ref main`.
+  - On any ref but `main` the run only validates the config and skips both deploy jobs,
+    yet it shows green. Nothing is redeployed.
+  - A run on `main` deploys both the staging app and the production app. Open the run
+    and confirm the job named **Deploy Collector (Production)** or **Deploy OpenObserve
+    (Production)** ran and passed, not "skipped".
 - These are monitoring only. If they are down, users are not affected.
 - The Fly deploy tokens used by GitHub expire around 2027-08-03. Deploys of these two
   apps fail after that until the tokens are replaced.
