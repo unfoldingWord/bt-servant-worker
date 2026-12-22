@@ -34,7 +34,6 @@ import {
   releaseDeletedLanguage,
 } from './services/language-registry/claims.js';
 import {
-  LANGUAGE_REGISTRY_KV_KEY,
   patchOrgLanguages,
   readOrgLanguagesStrict,
   readRegistryStrict,
@@ -135,6 +134,7 @@ import {
 } from './services/partner-keys/key-material.js';
 import type { RotateOutcome } from './services/partner-keys/ledger.js';
 import { orgHasConfig } from './services/partner-keys/org-exists.js';
+import { isReservedOrgId, RESERVED_ORG_ERROR } from './utils/reserved-org.js';
 import { importLegacyUsers, readLegacyImportBody } from './services/partner-keys/legacy-import.js';
 import {
   type PartnerKeyRecord,
@@ -689,13 +689,14 @@ app.use('/api/v1/admin/*', async (c, next) => {
   );
 });
 
-// #487: the language registry lives in PROMPT_OVERRIDES under
-// `__language_registry__`, and org prompt overrides are stored there under the
-// bare org id. An "org" with that id could read, overwrite or delete the
-// registry through the org routes, so it never reaches them.
+// Worker-internal keys share KV namespaces with per-org data: the language
+// registry (#487) and org prompt overrides both live in PROMPT_OVERRIDES, the
+// latter under the bare org id. An "org" whose id is a reserved key, or starts
+// like one, could read, overwrite or delete it through the org routes, so no
+// `__`-prefixed org id reaches them (see utils/reserved-org.ts).
 app.use('/api/v1/admin/orgs/:org/*', async (c, next) => {
-  if (c.req.param('org') === LANGUAGE_REGISTRY_KV_KEY) {
-    return c.json({ error: `Org id '${LANGUAGE_REGISTRY_KV_KEY}' is reserved` }, 400);
+  if (isReservedOrgId(c.req.param('org'))) {
+    return c.json({ error: RESERVED_ORG_ERROR }, 400);
   }
   return next();
 });
@@ -1944,7 +1945,7 @@ function parseTransferTarget(body: unknown): { toOrg: string; toLanguage: string
   if (typeof body !== 'object' || body === null) return null;
   const { to_org: toOrg, to_language: toLanguage } = body as Record<string, unknown>;
   if (typeof toOrg !== 'string' || toOrg.length === 0 || validateOrgNotReserved(toOrg)) return null;
-  if (toOrg === LANGUAGE_REGISTRY_KV_KEY) return null;
+  if (isReservedOrgId(toOrg)) return null;
   if (validateLanguageName(toLanguage) !== null) return null;
   return { toOrg, toLanguage: toLanguage as string };
 }
