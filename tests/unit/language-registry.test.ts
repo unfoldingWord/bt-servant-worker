@@ -1170,3 +1170,50 @@ describe('legacy single-value registry: migration conflicts', () => {
     expect(kv.store.has(LANGUAGE_REGISTRY_KV_KEY)).toBe(true);
   });
 });
+
+describe('transfer steps against a fresh read of their key (Codex review)', () => {
+  const run = (onStep: (s: string) => void) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep,
+    });
+  const rewriteArb = (change: (v: Record<string, unknown>) => void) => {
+    const value = JSON.parse(kv.store.get(ARB)!);
+    change(value);
+    kv.store.set(ARB, JSON.stringify(value));
+  };
+
+  it("clear_pending keeps another transfer's intent recorded meanwhile", async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = await run((s) => {
+      if (s !== 'clear_pending') return;
+      rewriteArb((v) => {
+        v.pending = [...(v.pending as unknown[]), { org: 'fourth', language: 'arabic-4' }];
+      });
+    });
+    expect(outcome).toMatchObject({ ok: true });
+    expect(kv.pending().arb).toEqual([{ org: 'fourth', language: 'arabic-4' }]);
+  });
+
+  it('previous_owner and the cleanup follow an owner change seen by record_intent', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.seed('fourth', arabic());
+    const outcome = await run((s) => {
+      if (s !== 'record_intent') return;
+      rewriteArb((v) => {
+        v.entry = { ...(v.entry as object), org: 'fourth' };
+      });
+    });
+    expect(outcome).toMatchObject({ ok: true, previous: { org: 'fourth', language: 'arabic' } });
+    expect(kv.languages('fourth').languages[0]?.published).toBe(false);
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'other', language: 'msa' });
+    expect(kv.pending().arb).toBeUndefined();
+  });
+});

@@ -188,7 +188,7 @@ export async function transferRegistryKey(input: TransferInput): Promise<Transfe
   await publishTarget(input, state);
   const entry = await pointRegistry(input);
   await unpublishPending(input, state);
-  await clearPending(input);
+  await clearPending(input, state);
   const { previous } = state;
   // prettier-ignore
   input.logger.log('language_registry_transferred', { key: input.key, to_org: input.toOrg, to_language: input.toLanguage, from_org: previous?.org ?? null, from_language: previous?.language ?? null, pending_count: state.pending.length });
@@ -198,34 +198,44 @@ export async function transferRegistryKey(input: TransferInput): Promise<Transfe
 /**
  * Step 1: the target and every copy to unpublish, written before any publish.
  * Built on the fresh read: any owner recorded since the first read is added
- * to this transfer's cleanup, never dropped.
+ * to this transfer's cleanup, never dropped, and the owner the key is taken
+ * from (`previous`) is the one that fresh read names.
  */
 async function recordIntent(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('record_intent');
   const target = { org: input.toOrg, language: input.toLanguage };
+  const firstRead = state.pending;
   const patch = (record: CodeRecord) => {
     const fresh = pendingOwners(record, input);
-    const known = new Set(state.pending.map((o) => `${o.org}\n${o.language}`));
-    state.pending = [
-      ...state.pending,
-      ...fresh.filter((o) => !known.has(`${o.org}\n${o.language}`)),
-    ];
+    const known = new Set(firstRead.map(ownerId));
+    // Rebuilt from the first read on every attempt, so a 429 retry never stacks owners.
+    state.pending = [...firstRead, ...fresh.filter((o) => !known.has(ownerId(o)))];
+    state.previous = fresh.at(-1) ?? firstRead.at(-1) ?? null;
     record.pending = [...state.pending, target];
     return true;
   };
   await patchCode(input.kv, input.key, patch, input.logger);
 }
 
+const ownerId = (o: RegistryOwner) => `${o.org}\n${o.language}`;
+
 /**
- * Step 5: drop the finished cleanup list. A failure is thrown (the transfer
- * reports step `clear_pending`): a leftover list blocks other orgs' publishes
- * of the key, so the admin must re-run the transfer to clear it.
+ * Step 5: drop the cleanup this transfer finished: its target and every copy
+ * it unpublished. Anything else in the fresh list (another transfer of the
+ * same key recorded its intent meanwhile) is kept, so that transfer can still
+ * resume. A failure is thrown (the transfer reports step `clear_pending`): a
+ * leftover list blocks other orgs' publishes of the key, so the admin must
+ * re-run the transfer to clear it.
  */
-async function clearPending(input: TransferInput): Promise<void> {
+async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('clear_pending');
+  const done = new Set(
+    [...state.pending, { org: input.toOrg, language: input.toLanguage }].map(ownerId)
+  );
   const patch = (record: CodeRecord) => {
-    if (record.pending.length === 0) return false;
-    record.pending = [];
+    const left = record.pending.filter((o) => !done.has(ownerId(o)));
+    if (left.length === record.pending.length) return false;
+    record.pending = left;
     return true;
   };
   await patchCode(input.kv, input.key, patch, input.logger);
