@@ -41,6 +41,21 @@ export interface UnmatchedTrigger {
   rawToken: string;
   /** Full configured option list for this kind, for the disambiguation reply */
   availableOptions: AvailableOption[];
+  /**
+   * worker#487: published languages from other orgs that this `@name` token
+   * matched in the global registry, when it matched more than one. The user
+   * is asked to pick one by typing its `@code`; nothing is applied this turn.
+   */
+  registryCandidates?: RegistryChoice[];
+}
+
+/** One registry choice offered for an ambiguous `@name` (worker#487). */
+export interface RegistryChoice {
+  /** Registry key, typed as `@<key>`: `arb`, `ind-dcv` */
+  key: string;
+  org: string;
+  language: string;
+  label?: string;
 }
 
 export interface ClassifierResult {
@@ -356,5 +371,30 @@ export function classifyTriggers(messageText: string, ctx: ClassifierContext): C
     clearMode,
     clearLanguage,
     ...(modeMatchTier === undefined ? {} : { modeMatchTier }),
+  };
+}
+
+const SIGIL_FOR: Record<TriggerKind, string> = { mode: '#', language: '@' };
+
+/**
+ * worker#487: the result with one unmatched trigger resolved elsewhere (the
+ * global language registry): it is dropped from `unmatchedTriggers` and its
+ * token is stripped from `strippedMessage`, exactly as if the classifier had
+ * matched it. `strippedMessage` is the unmatched token texts, space-joined,
+ * then the rest of the message, so the rest is recovered by length.
+ */
+export function dropUnmatchedTrigger(result: ClassifierResult, index: number): ClassifierResult {
+  const texts = result.unmatchedTriggers.map((t) => `${SIGIL_FOR[t.kind]}${t.rawToken}`);
+  const prefix = texts.join(' ');
+  if (index < 0 || index >= texts.length || !result.strippedMessage.startsWith(prefix)) {
+    return result;
+  }
+  const rest = result.strippedMessage.slice(prefix.length).trimStart();
+  const kept = texts.filter((_, i) => i !== index);
+  const strippedMessage = kept.length === 0 ? rest : `${kept.join(' ')}${rest ? ' ' + rest : ''}`;
+  return {
+    ...result,
+    strippedMessage,
+    unmatchedTriggers: result.unmatchedTriggers.filter((_, i) => i !== index),
   };
 }

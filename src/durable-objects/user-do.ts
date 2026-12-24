@@ -128,7 +128,11 @@ import {
   type MetricLabels,
 } from '../services/telemetry/index.js';
 import { chatTurnText, type ChatTurnText } from '../services/telemetry/chat-turn-text.js';
-import { classifyTriggers, ClassifierResult } from '../services/classifier/index.js';
+import {
+  classifyTriggers,
+  ClassifierResult,
+  dropUnmatchedTrigger,
+} from '../services/classifier/index.js';
 import type { UnmatchedTrigger } from '../services/classifier/index.js';
 import {
   detectWrittenLanguage,
@@ -141,7 +145,14 @@ import {
   validateChatBody,
 } from '../utils/chat-validation.js';
 import { hasClientHistory, sanitizeClientHistory } from '../utils/history-validation.js';
-import { OrgLanguages, resolveEffectiveLanguage } from '../types/languages.js';
+import { languageRegistryKey, OrgLanguages, resolveEffectiveLanguage } from '../types/languages.js';
+import {
+  parseRegistryPick,
+  registryPick,
+  resolveRegistryKey,
+  resolveRegistryToken,
+} from '../services/language-registry/resolve.js';
+import type { RegistryLanguage } from '../services/language-registry/resolve.js';
 import { InternalQueueEntry } from '../types/queue.js';
 import { statusUpdate, uiString } from '../i18n/ui-strings.js';
 import { createStatusEmitter, StatusEmitter } from '../i18n/status-emitter.js';
@@ -321,6 +332,16 @@ export function decideLanguagePersistence(
 
 /** Where the turn's requested language came from (rung of the cascade). */
 export type LanguageSource = 'trigger' | 'persisted' | 'org_default' | 'none';
+
+/** The language a turn runs in, and what (if anything) to save for next time. */
+interface TurnLanguage {
+  activeLanguageName: string | undefined;
+  /** Display label when the language is another org's (worker#487 registry pick). */
+  activeLanguageLabel?: string;
+  languageDocument: string | undefined;
+  newEffectiveLanguageName: string | undefined;
+  languageSource: LanguageSource;
+}
 
 /**
  * Per-turn language/trigger context handed to the orchestrator.
@@ -2462,17 +2483,24 @@ export class UserDO {
     logger: RequestLogger
   ) {
     const isGroupChat = this.isGroupChatType(body);
-    const classified = classifyTriggers(loaded.messageText, {
+    const classifiedRaw = classifyTriggers(loaded.messageText, {
       availableModes: chatTriggerModeOptions(loaded.orgModes.modes, {
         isGroupChat,
         isAdmin: loaded.isAdmin,
       }),
+      // worker#487: a language with a code also answers to it (`@arb`,
+      // `@ind-dcv`), at the exact tier only, so the org's own copy wins.
       availableLanguages: loaded.orgLanguages.languages
         .filter((l) => loaded.isAdmin || l.published === true)
-        .map((l) => ({ name: l.name, label: l.label })),
+        .map((l) => {
+          const key = languageRegistryKey(l);
+          return { name: l.name, label: l.label, ...(key ? { aliases: [key] } : {}) };
+        }),
     });
+    const registry = await this.lookupRegistryTrigger(classifiedRaw, logger);
+    const classified = registry.classified;
 
-    const result = await this.applyTriggerOverrides(body, loaded, classified, logger);
+    const result = await this.applyTriggerOverrides(body, loaded, classified, logger, registry.hit);
 
     // #360: when the message was ONLY trigger tokens, the classifier strips it
     // to the empty string — and an empty user turn makes the Anthropic API
@@ -2522,8 +2550,50 @@ export class UserDO {
   ): TriggerOnlyContext | undefined {
     return buildTriggerOnlyContext(classified, {
       modeLabel: this.modeLabelFor(loaded, result.activeModeName),
-      languageLabel: this.languageLabelFor(loaded, result.activeLanguageName),
+      languageLabel:
+        result.activeLanguageLabel ?? this.languageLabelFor(loaded, result.activeLanguageName),
     });
+  }
+
+  /**
+   * worker#487: try the global registry for the first `@token` the request
+   * org's own languages did not match. A match is treated exactly like a
+   * classifier match (`languageName` is the `iso:<key>` pick, the token is
+   * stripped); several name matches become a pick list on that trigger; a KV
+   * failure leaves the turn as the classifier left it.
+   */
+  private async lookupRegistryTrigger(
+    classified: ClassifierResult,
+    logger: RequestLogger
+  ): Promise<{ classified: ClassifierResult; hit?: RegistryLanguage }> {
+    if (classified.languageName !== undefined || classified.clearLanguage) return { classified };
+    const index = classified.unmatchedTriggers.findIndex((t) => t.kind === 'language');
+    // `.at(-1)` would be the last trigger, so a miss is checked first.
+    const trigger = index >= 0 ? classified.unmatchedTriggers.at(index) : undefined;
+    if (!trigger) return { classified };
+    try {
+      const lookup = await resolveRegistryToken(
+        this.env.PROMPT_OVERRIDES,
+        trigger.rawToken,
+        logger
+      );
+      if (lookup.kind === 'resolved') {
+        const dropped = dropUnmatchedTrigger(classified, index);
+        return {
+          classified: { ...dropped, languageName: registryPick(lookup.match.key) },
+          hit: lookup.match,
+        };
+      }
+      if (lookup.kind === 'choices') {
+        const unmatchedTriggers = classified.unmatchedTriggers.map((t, i) =>
+          i === index ? { ...t, registryCandidates: lookup.candidates } : t
+        );
+        return { classified: { ...classified, unmatchedTriggers } };
+      }
+    } catch (error) {
+      logger.warn('language_registry_read_failed', { phase: 'trigger', error: String(error) });
+    }
+    return { classified };
   }
 
   /** Emit the classifier-result + persistence telemetry for one chat turn. */
@@ -2611,7 +2681,8 @@ export class UserDO {
     body: ChatRequest,
     loaded: Awaited<ReturnType<UserDO['loadChatContext']>>,
     classified: ClassifierResult,
-    logger: RequestLogger
+    logger: RequestLogger,
+    registryHit?: RegistryLanguage
   ) {
     let resolved = loaded.resolved;
     let activeModeName = loaded.activeModeName;
@@ -2629,7 +2700,7 @@ export class UserDO {
       }
     }
 
-    const language = this.resolveLanguageForTurn(loaded, classified, logger);
+    const language = await this.resolveLanguageForTurn(loaded, classified, logger, registryHit);
 
     const modePersistence = decideModePersistence(
       classified,
@@ -2651,6 +2722,7 @@ export class UserDO {
       activeModeName,
       languageDocument: language.languageDocument,
       activeLanguageName: language.activeLanguageName,
+      activeLanguageLabel: language.activeLanguageLabel,
       languageSource: language.languageSource,
       modePersistence,
       languagePersistence,
@@ -3280,16 +3352,12 @@ export class UserDO {
    * stale-masked trigger (unpublished/missing, non-admin) also leaves the
    * field undefined so persistence never writes a name we can't resolve.
    */
-  private resolveLanguageForTurn(
+  private async resolveLanguageForTurn(
     loaded: Awaited<ReturnType<UserDO['loadChatContext']>>,
     classified: ClassifierResult,
-    logger: RequestLogger
-  ): {
-    activeLanguageName: string | undefined;
-    languageDocument: string | undefined;
-    newEffectiveLanguageName: string | undefined;
-    languageSource: LanguageSource;
-  } {
+    logger: RequestLogger,
+    registryHit?: RegistryLanguage
+  ): Promise<TurnLanguage> {
     if (classified.clearLanguage) {
       return {
         activeLanguageName: undefined,
@@ -3303,6 +3371,9 @@ export class UserDO {
       loaded.selectedLanguageName,
       loaded.orgLanguages.defaultLanguage
     );
+    // worker#487: a registry pick (`iso:arb`), typed this turn or saved.
+    const pickKey = parseRegistryPick(requestedName);
+    if (pickKey) return this.resolveRegistryLanguage(pickKey, source, logger, registryHit);
     const triggerActivated = source === 'trigger';
     const resolution = resolveEffectiveLanguage(loaded.orgLanguages, requestedName, {
       includeUnpublished: loaded.isAdmin,
@@ -3316,11 +3387,73 @@ export class UserDO {
         reason: resolution.reason,
         source,
       });
+      const followed = await this.followLanguageCode(loaded, requestedName, source, logger);
+      if (followed) return followed;
     }
     return {
       activeLanguageName: resolution.effectiveLanguageName,
       languageDocument: resolution.languageDocument,
       newEffectiveLanguageName: triggerActivated ? resolution.effectiveLanguageName : undefined,
+      languageSource: source,
+    };
+  }
+
+  /**
+   * worker#487: the org's copy of a language is a draft now (for example it
+   * was transferred away) but carries a code, so follow the code to whoever
+   * publishes it. The saved bare slug is kept: if the org publishes its copy
+   * again, it wins again.
+   */
+  private async followLanguageCode(
+    loaded: Awaited<ReturnType<UserDO['loadChatContext']>>,
+    requestedName: string | undefined,
+    source: LanguageSource,
+    logger: RequestLogger
+  ): Promise<TurnLanguage | null> {
+    const draft = loaded.orgLanguages.languages.find((l) => l.name === requestedName);
+    const key = draft ? languageRegistryKey(draft) : null;
+    if (!key) return null;
+    const followed = await this.resolveRegistryLanguage(key, source, logger);
+    return followed.languageDocument ? { ...followed, newEffectiveLanguageName: undefined } : null;
+  }
+
+  /**
+   * worker#487: serve another org's published language through the registry.
+   * The key is re-read every turn, so a saved pick follows a transfer. A KV
+   * failure or a stale entry serves no language document and never fails the turn.
+   */
+  private async resolveRegistryLanguage(
+    key: string,
+    source: LanguageSource,
+    logger: RequestLogger,
+    hit?: RegistryLanguage
+  ): Promise<TurnLanguage> {
+    let match: RegistryLanguage | null = hit?.key === key ? hit : null;
+    if (!match) {
+      try {
+        match = await resolveRegistryKey(this.env.PROMPT_OVERRIDES, key, logger);
+      } catch (error) {
+        logger.warn('language_registry_read_failed', { phase: source, key, error: String(error) });
+      }
+    }
+    if (!match) {
+      logger.warn('language_not_found', {
+        active_language: registryPick(key),
+        reason: 'registry',
+        source,
+      });
+      return {
+        activeLanguageName: undefined,
+        languageDocument: undefined,
+        newEffectiveLanguageName: undefined,
+        languageSource: source,
+      };
+    }
+    return {
+      activeLanguageName: registryPick(key),
+      activeLanguageLabel: match.label || match.language,
+      languageDocument: match.document,
+      newEffectiveLanguageName: source === 'trigger' ? registryPick(key) : undefined,
       languageSource: source,
     };
   }
