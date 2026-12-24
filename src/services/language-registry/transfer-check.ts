@@ -114,6 +114,27 @@ function previousOwner(record: CodeRecord, input: TransferInput): RegistryOwner 
   return pendingOwners(record, input).at(-1) ?? null;
 }
 
+/** This transfer's cleanup entries: every copy to unpublish, and its target, tagged. */
+function myCleanup(input: TransferInput, state: TransferState): PendingOwner[] {
+  const target = { org: input.toOrg, language: input.toLanguage };
+  return [...state.pending, target].map((o) => ({ ...o, transfer: state.transferId }));
+}
+
+const holdsMine = (record: CodeRecord, state: TransferState) =>
+  record.pending.some((o) => o.transfer === state.transferId);
+
+/**
+ * Another transfer of the same key took this one's cleanup on and finished,
+ * so this one must not go on to publish or point (its copies would be left
+ * untracked). The route answers 409 transfer_superseded.
+ */
+function superseded(input: TransferInput): RegistryUnavailableError {
+  return new RegistryUnavailableError(
+    `Another transfer of ${input.key} finished while this one was running`,
+    'transfer_superseded'
+  );
+}
+
 const ownerId = (o: RegistryOwner) => `${o.org}\n${o.language}`;
 const tagOf = (o: PendingOwner) => o.transfer ?? '';
 
@@ -209,7 +230,7 @@ export async function transferRegistryKey(input: TransferInput): Promise<Transfe
   if ('ok' in state) return state;
   await recordIntent(input, state);
   await publishTarget(input, state);
-  const entry = await pointRegistry(input);
+  const entry = await pointRegistry(input, state);
   await unpublishPending(input, state);
   await clearPending(input, state);
   const { previous } = state;
@@ -226,7 +247,6 @@ export async function transferRegistryKey(input: TransferInput): Promise<Transfe
  */
 async function recordIntent(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('record_intent');
-  const target = { org: input.toOrg, language: input.toLanguage };
   const firstRead = state.pending;
   const patch = (record: CodeRecord) => {
     const fresh = pendingOwners(record, input);
@@ -237,8 +257,7 @@ async function recordIntent(input: TransferInput, state: TransferState): Promise
     state.absorbed = new Set(record.pending.map(tagOf));
     // Earlier entries stay as they are (another transfer may still need them);
     // this transfer appends its own, tagged, and clears them at step 5.
-    const mine = [...state.pending, target].map((o) => ({ ...o, transfer: state.transferId }));
-    record.pending = [...record.pending, ...mine];
+    record.pending = [...record.pending, ...myCleanup(input, state)];
     return true;
   };
   await patchCode(input.kv, input.key, patch, input.logger);
@@ -274,6 +293,8 @@ async function clearPending(input: TransferInput, state: TransferState): Promise
  */
 async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('publish_target');
+  // Never publish once another transfer has cleared this one's cleanup record.
+  if (!holdsMine(await readCodeStrict(input.kv, input.key), state)) throw superseded(input);
   const patch = (list: OrgLanguages) => {
     const target = currentTarget(input, list);
     state.toList = list;
@@ -301,7 +322,7 @@ function currentTarget(input: TransferInput, list: OrgLanguages): Language {
  * Point the key at the target. Always rewritten, so `updatedAt` is fresh and
  * the claim grace covers the target's publish.
  */
-async function pointRegistry(input: TransferInput): Promise<RegistryEntry> {
+async function pointRegistry(input: TransferInput, state: TransferState): Promise<RegistryEntry> {
   input.onStep?.('point_registry');
   // Re-check the target right before naming it the owner, so a target recoded
   // since step 2 stops the transfer instead of becoming a fresh owner entry.
@@ -315,11 +336,18 @@ async function pointRegistry(input: TransferInput): Promise<RegistryEntry> {
   }
   const entry = entryFor(input.toOrg, target, input.now ?? new Date());
   // Only this key is written, and its pending cleanup comes from the fresh read.
+  // If another transfer cleared this one's cleanup after step 2, the target is
+  // already published: record the cleanup again (so a re-run unpublishes it)
+  // instead of pointing, and stop.
+  let wasSuperseded = false;
   const patch = (record: CodeRecord) => {
-    record.entry = entry;
+    wasSuperseded = !holdsMine(record, state);
+    if (wasSuperseded) record.pending = [...record.pending, ...myCleanup(input, state)];
+    else record.entry = entry;
     return true;
   };
   await patchCode(input.kv, input.key, patch, input.logger);
+  if (wasSuperseded) throw superseded(input);
   return entry;
 }
 

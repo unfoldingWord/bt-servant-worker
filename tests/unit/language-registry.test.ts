@@ -1307,3 +1307,62 @@ describe('previous_owner (Codex review, round 2)', () => {
     expect(kv.languages('jordan').languages[0]?.published).toBe(false);
   });
 });
+
+describe('a transfer superseded by a later one stops (Codex review, round 3)', () => {
+  /** Another transfer took this one's cleanup on and finished: new owner, no cleanup left. */
+  const finishedElsewhere = () =>
+    rewriteArb((v) => {
+      v.entry = { ...(v.entry as object), org: 'third', language: 'arabic-3' };
+      delete v.pending;
+    });
+  const run = (at: string) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        if (s === at) finishedElsewhere();
+      },
+    });
+
+  beforeEach(async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+  });
+
+  it('before publishing: publishes nothing', async () => {
+    await expect(run('publish_target')).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'third' });
+  });
+
+  it('after publishing: records its cleanup again instead of pointing', async () => {
+    await expect(run('point_registry')).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('other').languages[0]?.published).toBe(true);
+    expect(kv.registry().arb).toMatchObject({ org: 'third' }); // not pointed
+    expect(kv.pending().arb).toContainEqual({ org: 'other', language: 'msa' });
+    // The published copy is tracked: other orgs are blocked until a re-run cleans it up.
+    expect(await save('fourth', arabic({ name: 'arabic-4' }))).toMatchObject({
+      ok: false,
+      conflict: { code: 'language_transfer_unfinished' },
+    });
+  });
+});
+
+describe('migration keeps tagged cleanup entries (Codex review, round 3)', () => {
+  it('appends a missing legacy copy even when the per-key list has tagged duplicates', async () => {
+    const tagged = [
+      { org: 'x', language: 'a', transfer: 't1' },
+      { org: 'x', language: 'a', transfer: 't2' },
+    ];
+    kv.store.set(ARB, JSON.stringify({ version: 2, pending: tagged }));
+    kv.store.set(
+      LANGUAGE_REGISTRY_KV_KEY,
+      JSON.stringify({ version: 1, entries: {}, pending: { arb: [{ org: 'y', language: 'b' }] } })
+    );
+    await migrateLegacyRegistry(kv.asKV(), logger);
+    expect(kv.rawPending().arb).toEqual([...tagged, { org: 'y', language: 'b' }]);
+  });
+});

@@ -14,7 +14,9 @@
  * - a per-key entry for ANOTHER org language: kept, and reported as a
  *   conflict, so a super admin can transfer the key if the legacy owner should
  *   have it. Nothing is overwritten.
- * - pending cleanup lists are unioned, so no copy a transfer must unpublish is lost.
+ * - legacy cleanup copies the per-key list does not name yet are appended;
+ *   existing (possibly tagged) entries are kept as they are, so no copy a
+ *   transfer must unpublish is lost.
  */
 import type { RequestLogger } from '../../utils/logger.js';
 import {
@@ -42,9 +44,10 @@ export interface MigrationResult {
 
 const ownerOf = (e: RegistryEntry): RegistryOwner => ({ org: e.org, language: e.language });
 
-function unionOwners(a: RegistryOwner[], b: RegistryOwner[]): RegistryOwner[] {
-  const seen = new Set<string>();
-  return [...a, ...b].filter((o) => {
+/** Legacy cleanup copies the per-key list does not name yet (existing entries are never touched). */
+function missingOwners(existing: RegistryOwner[], legacy: RegistryOwner[]): RegistryOwner[] {
+  const seen = new Set(existing.map((o) => `${o.org}\n${o.language}`));
+  return legacy.filter((o) => {
     const id = `${o.org}\n${o.language}`;
     if (seen.has(id)) return false;
     seen.add(id);
@@ -70,9 +73,9 @@ function mergeKey(
   ) {
     onConflict(record.entry, legacyEntry);
   }
-  const pending = unionOwners(record.pending, legacyPending);
-  if (pending.length !== record.pending.length) {
-    record.pending = pending;
+  const missing = missingOwners(record.pending, legacyPending);
+  if (missing.length > 0) {
+    record.pending = [...record.pending, ...missing];
     changed = true;
   }
   return changed;

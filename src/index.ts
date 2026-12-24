@@ -1973,6 +1973,10 @@ function transferErrorResponse(
   if (error.detail === 'not_migrated') {
     return { status: 503, body: notMigratedBody('nothing was transferred') };
   }
+  if (error.detail === 'transfer_superseded') {
+    // prettier-ignore
+    return { status: 409, body: { error: `Another transfer of ${key} finished while this one was running, so this one stopped. Check who owns ${key} now and run the transfer again if this target should have it.`, failed_step: step, code: 'transfer_superseded' } };
+  }
   if (error.detail === 'target_changed') {
     // Re-running would 404 or 400; finishing means transferring to a language that has the code.
     // prettier-ignore
