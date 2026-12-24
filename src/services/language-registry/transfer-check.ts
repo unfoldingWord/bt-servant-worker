@@ -124,6 +124,21 @@ const holdsMine = (record: CodeRecord, state: TransferState) =>
   record.pending.some((o) => o.transfer === state.transferId);
 
 /**
+ * A later transfer of the same key has taken this one over: it cleared this
+ * one's cleanup, or it recorded its own intent after this one's step 1 (a tag
+ * that is neither this transfer's nor one it absorbed). That later transfer
+ * absorbed this one's cleanup, so this one must not publish, point or
+ * unpublish. Not used at `clear_pending`, which must still drop this
+ * transfer's own entries while a newer one has only recorded intent.
+ */
+function takenOver(record: CodeRecord, state: TransferState): boolean {
+  if (!holdsMine(record, state)) return true;
+  return record.pending.some(
+    (o) => o.transfer !== state.transferId && !state.absorbed.has(tagOf(o))
+  );
+}
+
+/**
  * Another transfer of the same key took this one's cleanup on and finished,
  * so this one must not go on to publish or point (its copies would be left
  * untracked). The route answers 409 transfer_superseded.
@@ -186,7 +201,7 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
     // else, a later transfer has pointed it (and owns the cleanup), so stop.
     const record = await readCodeStrict(input.kv, input.key);
     const pointedElsewhere = !pointsAt(record.entry, input.toOrg, input.toLanguage);
-    if (!holdsMine(record, state) || pointedElsewhere) throw superseded(input);
+    if (takenOver(record, state) || pointedElsewhere) throw superseded(input);
     // prettier-ignore
     await patchOrgLanguages(input.kv, org, (list) => unpublishCopies(input, org, list, names), input.logger);
   }
@@ -306,8 +321,8 @@ async function clearPending(input: TransferInput, state: TransferState): Promise
  */
 async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('publish_target');
-  // Never publish once another transfer has cleared this one's cleanup record.
-  if (!holdsMine(await readCodeStrict(input.kv, input.key), state)) throw superseded(input);
+  // Never publish once a later transfer has taken this one over.
+  if (takenOver(await readCodeStrict(input.kv, input.key), state)) throw superseded(input);
   const patch = (list: OrgLanguages) => {
     const target = currentTarget(input, list);
     state.toList = list;
@@ -351,12 +366,15 @@ async function pointRegistry(input: TransferInput, state: TransferState): Promis
   // Only this key is written, and its pending cleanup comes from the fresh read.
   // If another transfer cleared this one's cleanup after step 2, the target is
   // already published: record the cleanup again (so a re-run unpublishes it)
-  // instead of pointing, and stop.
+  // instead of pointing, and stop. If a later transfer recorded its intent
+  // while this one's cleanup is still there, it has absorbed that cleanup and
+  // may already have pointed the key: write nothing, and stop.
   let wasSuperseded = false;
   const patch = (record: CodeRecord) => {
-    wasSuperseded = !holdsMine(record, state);
-    if (wasSuperseded) record.pending = [...record.pending, ...myCleanup(input, state)];
-    else record.entry = entry;
+    wasSuperseded = takenOver(record, state);
+    if (!wasSuperseded) record.entry = entry;
+    else if (holdsMine(record, state)) return false;
+    else record.pending = [...record.pending, ...myCleanup(input, state)];
     return true;
   };
   await patchCode(input.kv, input.key, patch, input.logger);

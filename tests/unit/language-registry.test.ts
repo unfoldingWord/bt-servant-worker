@@ -1442,3 +1442,54 @@ describe('clear_pending keeps cleanup once another transfer re-pointed the key',
     );
   });
 });
+
+describe('a later transfer that recorded intent takes this one over (George review, bench round 2)', () => {
+  /** A later transfer t2 back to jordan absorbed t1's cleanup and (optionally) pointed the key. */
+  const laterTransfer = (point: boolean) =>
+    rewriteArb((v) => {
+      v.pending = [
+        ...(v.pending as []),
+        { org: 'other', language: 'msa', transfer: 't2' },
+        { org: 'jordan', language: 'arabic', transfer: 't2' },
+      ];
+      if (point) v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+    });
+  const run = (at: string, point: boolean) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      transferId: 't1',
+      logger,
+      onStep: (s) => {
+        if (s === at) laterTransfer(point);
+      },
+    });
+
+  beforeEach(async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+  });
+
+  it('at point_registry: never steals the key back, and leaves the later owner published', async () => {
+    await expect(run('point_registry', true)).rejects.toMatchObject({
+      detail: 'transfer_superseded',
+    });
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan', language: 'arabic' });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.rawPending().arb).toContainEqual({
+      org: 'jordan',
+      language: 'arabic',
+      transfer: 't2',
+    });
+  });
+
+  it('at publish_target: publishes nothing', async () => {
+    await expect(run('publish_target', false)).rejects.toMatchObject({
+      detail: 'transfer_superseded',
+    });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan' });
+  });
+});
