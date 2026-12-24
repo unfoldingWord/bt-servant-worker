@@ -182,7 +182,11 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
     input.onStep?.('unpublish_previous');
     // A later transfer that took this one's cleanup on (and so now owns the
     // key) handles these copies; this one must not unpublish its new owner.
-    if (!holdsMine(await readCodeStrict(input.kv, input.key), state)) throw superseded(input);
+    // After step 3 the registry names this transfer's target; if it names anyone
+    // else, a later transfer has pointed it (and owns the cleanup), so stop.
+    const record = await readCodeStrict(input.kv, input.key);
+    const pointedElsewhere = !pointsAt(record.entry, input.toOrg, input.toLanguage);
+    if (!holdsMine(record, state) || pointedElsewhere) throw superseded(input);
     // prettier-ignore
     await patchOrgLanguages(input.kv, org, (list) => unpublishCopies(input, org, list, names), input.logger);
   }

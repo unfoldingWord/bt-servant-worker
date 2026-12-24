@@ -1391,3 +1391,27 @@ describe('a transfer superseded after pointing stops before cleanup (Codex verif
     expect(kv.registry().arb).toMatchObject({ org: 'jordan' });
   });
 });
+
+describe('a transfer whose key was re-pointed by a later one stops before cleanup (final Codex pass)', () => {
+  it('never unpublishes the owner a later transfer pointed at, even while its tag is still recorded', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        // A later transfer back to jordan pointed the key but has not cleared pending yet.
+        if (s !== 'unpublish_previous') return;
+        rewriteArb((v) => {
+          v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+        });
+      },
+    });
+    await expect(outcome).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.pending().arb).toContainEqual({ org: 'other', language: 'msa' });
+  });
+});
