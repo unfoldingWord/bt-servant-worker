@@ -10,18 +10,22 @@ import { isIndividualLanguageCode, isLanguageVariant } from '../../utils/languag
 import { languageRegistryKey } from '../../types/languages.js';
 import type { Language, OrgLanguages } from '../../types/languages.js';
 import {
+  assertRegistryMigrated,
+  CodeRecord,
   entryFor,
   entryIsFresh,
   heldKey,
-  LanguageRegistry,
+  listRegistryStrict,
+  LANGUAGE_REGISTRY_KV_KEY,
+  patchCode,
   pointsAt,
+  readCodeStrict,
   readOrgLanguagesStrict,
-  readRegistryStrict,
   RegistryEntry,
   RegistryUnavailableError,
   RegistryOwner,
+  PendingOwner,
   patchOrgLanguages,
-  writeRegistry,
 } from './store.js';
 
 /** True for "arb" or "ind-dcv": an individual code, optionally with a known variant. */
@@ -44,6 +48,8 @@ interface TransferInput {
   toOrg: string;
   toLanguage: string;
   logger: RequestLogger;
+  /** Tags this transfer's cleanup entries; a fresh id per call by default. */
+  transferId?: string;
   /** Called before each write, so a failure can name the step that failed. */
   onStep?: (step: TransferStep) => void;
   now?: Date;
@@ -53,11 +59,17 @@ interface TransferInput {
 interface TransferState {
   toList: OrgLanguages;
   target: Language;
-  registry: LanguageRegistry;
   /** The owner the key is taken from now (or, on a re-run, the latest one). */
   previous: RegistryOwner | null;
   /** Every copy that must end up unpublished (never the target). */
   pending: RegistryOwner[];
+  /** This transfer's tag on the cleanup entries it records. */
+  transferId: string;
+  /**
+   * Tags of the cleanup entries this transfer found and took on at step 1;
+   * step 5 clears those and its own, and keeps any recorded later.
+   */
+  absorbed: Set<string>;
   /**
    * Language lists of the orgs in `pending`, keyed by org (shares `toList`).
    * Read before any write so an unreadable list fails before intent is
@@ -81,20 +93,65 @@ const isTarget = (o: RegistryOwner, input: TransferInput) =>
  * The copies to unpublish: every copy earlier unfinished transfers touched,
  * plus the current owner. Deduplicated; never the target itself.
  */
-function pendingOwners(registry: LanguageRegistry, input: TransferInput): RegistryOwner[] {
-  const entry = registry.entries.get(input.key);
-  const all = [
-    ...(registry.pending.get(input.key) ?? []),
-    ...(entry ? [{ org: entry.org, language: entry.language }] : []),
-  ];
+function pendingOwners(record: CodeRecord, input: TransferInput): RegistryOwner[] {
+  const { entry } = record;
+  const all = [...record.pending, ...(entry ? [{ org: entry.org, language: entry.language }] : [])];
   const seen = new Set<string>();
-  return all.filter((o) => {
-    const id = `${o.org}\n${o.language}`;
-    if (isTarget(o, input) || seen.has(id)) return false;
+  const owners: RegistryOwner[] = [];
+  for (const { org, language } of all) {
+    const id = ownerId({ org, language });
+    if (isTarget({ org, language }, input) || seen.has(id)) continue;
     seen.add(id);
-    return true;
-  });
+    owners.push({ org, language });
+  }
+  return owners;
 }
+
+/** The owner the key is taken from: the current entry's, unless it is the target; else the last cleanup copy. */
+function previousOwner(record: CodeRecord, input: TransferInput): RegistryOwner | null {
+  const { entry } = record;
+  if (entry && !isTarget(entry, input)) return { org: entry.org, language: entry.language };
+  return pendingOwners(record, input).at(-1) ?? null;
+}
+
+/** This transfer's cleanup entries: every copy to unpublish, and its target, tagged. */
+function myCleanup(input: TransferInput, state: TransferState): PendingOwner[] {
+  const target = { org: input.toOrg, language: input.toLanguage };
+  return [...state.pending, target].map((o) => ({ ...o, transfer: state.transferId }));
+}
+
+const holdsMine = (record: CodeRecord, state: TransferState) =>
+  record.pending.some((o) => o.transfer === state.transferId);
+
+/**
+ * A later transfer of the same key has taken this one over: it cleared this
+ * one's cleanup, or it recorded its own intent after this one's step 1 (a tag
+ * that is neither this transfer's nor one it absorbed). That later transfer
+ * absorbed this one's cleanup, so this one must not publish, point or
+ * unpublish. Not used at `clear_pending`, which must still drop this
+ * transfer's own entries while a newer one has only recorded intent.
+ */
+function takenOver(record: CodeRecord, state: TransferState): boolean {
+  if (!holdsMine(record, state)) return true;
+  return record.pending.some(
+    (o) => o.transfer !== state.transferId && !state.absorbed.has(tagOf(o))
+  );
+}
+
+/**
+ * Another transfer of the same key took this one's cleanup on and finished,
+ * so this one must not go on to publish or point (its copies would be left
+ * untracked). The route answers 409 transfer_superseded.
+ */
+function superseded(input: TransferInput): RegistryUnavailableError {
+  return new RegistryUnavailableError(
+    `Another transfer of ${input.key} finished while this one was running`,
+    'transfer_superseded'
+  );
+}
+
+const ownerId = (o: RegistryOwner) => `${o.org}\n${o.language}`;
+const tagOf = (o: PendingOwner) => o.transfer ?? '';
 
 /** Read the language list of every org in `pending`. */
 async function readPendingLists(
@@ -117,10 +174,12 @@ async function readTransferState(input: TransferInput): Promise<TransferState | 
     // prettier-ignore
     return { ok: false, status: 400, error: `Language '${input.toLanguage}' does not have code ${input.key}; set its code first` };
   }
-  const registry = await readRegistryStrict(input.kv);
-  const pending = pendingOwners(registry, input);
+  await assertRegistryMigrated(input.kv);
+  const record = await readCodeStrict(input.kv, input.key);
+  const pending = pendingOwners(record, input);
   const lists = await readPendingLists(input, pending, toList);
-  return { toList, target, registry, previous: pending.at(-1) ?? null, pending, lists };
+  // prettier-ignore
+  return { toList, target, previous: previousOwner(record, input), pending, lists, transferId: input.transferId ?? crypto.randomUUID(), absorbed: new Set() };
 }
 
 /**
@@ -136,6 +195,13 @@ async function unpublishPending(input: TransferInput, state: TransferState): Pro
   }
   for (const [org, names] of byOrg) {
     input.onStep?.('unpublish_previous');
+    // A later transfer that took this one's cleanup on (and so now owns the
+    // key) handles these copies; this one must not unpublish its new owner.
+    // After step 3 the registry names this transfer's target; if it names anyone
+    // else, a later transfer has pointed it (and owns the cleanup), so stop.
+    const record = await readCodeStrict(input.kv, input.key);
+    const pointedElsewhere = !pointsAt(record.entry, input.toOrg, input.toLanguage);
+    if (takenOver(record, state) || pointedElsewhere) throw superseded(input);
     // prettier-ignore
     await patchOrgLanguages(input.kv, org, (list) => unpublishCopies(input, org, list, names), input.logger);
   }
@@ -195,23 +261,54 @@ export async function transferRegistryKey(input: TransferInput): Promise<Transfe
   return { ok: true, entry, previous };
 }
 
-/** Step 1: the target and every copy to unpublish, written before any publish. */
+/**
+ * Step 1: the target and every copy to unpublish, written before any publish.
+ * Built on the fresh read: any owner recorded since the first read is added
+ * to this transfer's cleanup, never dropped, and the owner the key is taken
+ * from (`previous`) is the one that fresh read names.
+ */
 async function recordIntent(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('record_intent');
-  const target = { org: input.toOrg, language: input.toLanguage };
-  state.registry.pending.set(input.key, [...state.pending, target]);
-  await writeRegistry(input.kv, state.registry, input.logger);
+  const firstRead = state.pending;
+  const patch = (record: CodeRecord) => {
+    const fresh = pendingOwners(record, input);
+    const known = new Set(firstRead.map(ownerId));
+    // Rebuilt from the first read on every attempt, so a 429 retry never stacks owners.
+    state.pending = [...firstRead, ...fresh.filter((o) => !known.has(ownerId(o)))];
+    state.previous = previousOwner(record, input) ?? firstRead.at(-1) ?? null;
+    state.absorbed = new Set(record.pending.map(tagOf));
+    // Earlier entries stay as they are (another transfer may still need them);
+    // this transfer appends its own, tagged, and clears them at step 5.
+    record.pending = [...record.pending, ...myCleanup(input, state)];
+    return true;
+  };
+  await patchCode(input.kv, input.key, patch, input.logger);
 }
 
 /**
- * Step 5: drop the finished cleanup list. A failure is thrown (the transfer
- * reports step `clear_pending`): a leftover list blocks other orgs' publishes
- * of the key, so the admin must re-run the transfer to clear it.
+ * Step 5: drop the cleanup this transfer finished: the entries it recorded,
+ * and the ones it found and took on at step 1 (it has unpublished those
+ * copies). Entries another transfer of the same key recorded after step 1 are
+ * kept, so that transfer can still resume. A failure is thrown (the transfer reports step `clear_pending`): a
+ * leftover list blocks other orgs' publishes of the key, so the admin must
+ * re-run the transfer to clear it.
  */
 async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('clear_pending');
-  state.registry.pending.delete(input.key);
-  await writeRegistry(input.kv, state.registry, input.logger);
+  const done = (o: PendingOwner) => o.transfer === state.transferId || state.absorbed.has(tagOf(o));
+  let pointedElsewhere = false;
+  const patch = (record: CodeRecord) => {
+    // Another transfer re-pointed the key: its copies are not this one's to
+    // stop tracking. Keep everything (a re-run clears it) and stop.
+    pointedElsewhere = !pointsAt(record.entry, input.toOrg, input.toLanguage);
+    if (pointedElsewhere) return false;
+    const left = record.pending.filter((o) => !done(o));
+    if (left.length === record.pending.length) return false;
+    record.pending = left;
+    return true;
+  };
+  await patchCode(input.kv, input.key, patch, input.logger);
+  if (pointedElsewhere) throw superseded(input);
 }
 
 /**
@@ -224,6 +321,8 @@ async function clearPending(input: TransferInput, state: TransferState): Promise
  */
 async function publishTarget(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('publish_target');
+  // Never publish once a later transfer has taken this one over.
+  if (takenOver(await readCodeStrict(input.kv, input.key), state)) throw superseded(input);
   const patch = (list: OrgLanguages) => {
     const target = currentTarget(input, list);
     state.toList = list;
@@ -264,8 +363,22 @@ async function pointRegistry(input: TransferInput, state: TransferState): Promis
     );
   }
   const entry = entryFor(input.toOrg, target, input.now ?? new Date());
-  state.registry.entries.set(input.key, entry);
-  await writeRegistry(input.kv, state.registry, input.logger);
+  // Only this key is written, and its pending cleanup comes from the fresh read.
+  // If another transfer cleared this one's cleanup after step 2, the target is
+  // already published: record the cleanup again (so a re-run unpublishes it)
+  // instead of pointing, and stop. If a later transfer recorded its intent
+  // while this one's cleanup is still there, it has absorbed that cleanup and
+  // may already have pointed the key: write nothing, and stop.
+  let wasSuperseded = false;
+  const patch = (record: CodeRecord) => {
+    wasSuperseded = takenOver(record, state);
+    if (!wasSuperseded) record.entry = entry;
+    else if (holdsMine(record, state)) return false;
+    else record.pending = [...record.pending, ...myCleanup(input, state)];
+    return true;
+  };
+  await patchCode(input.kv, input.key, patch, input.logger);
+  if (wasSuperseded) throw superseded(input);
   return entry;
 }
 
@@ -331,8 +444,9 @@ function orgProblems(
  */
 export async function checkRegistry(
   kv: KVNamespace
-): Promise<{ problems: RegistryProblem[]; scannedOrgs: number }> {
-  const registry = await readRegistryStrict(kv);
+): Promise<{ problems: RegistryProblem[]; scannedOrgs: number; legacyPresent: boolean }> {
+  const registry = await listRegistryStrict(kv);
+  const legacyPresent = (await kv.get(LANGUAGE_REGISTRY_KV_KEY)) !== null;
   const orgs = await listLanguageOrgs(kv);
   const held = new Map<string, Set<string>>();
   const problems: RegistryProblem[] = [];
@@ -351,7 +465,13 @@ export async function checkRegistry(
     }
   }
   for (const [key, owners] of registry.pending) {
-    if (owners.length > 0) problems.push({ problem: 'unfinished_transfer', key, owners });
+    if (owners.length > 0) {
+      // The report lists each copy once, without the transfer tags.
+      const unique = [
+        ...new Map(owners.map((o) => [ownerId(o), { org: o.org, language: o.language }])).values(),
+      ];
+      problems.push({ problem: 'unfinished_transfer', key, owners: unique });
+    }
   }
-  return { problems, scannedOrgs: orgs.length };
+  return { problems, scannedOrgs: orgs.length, legacyPresent };
 }

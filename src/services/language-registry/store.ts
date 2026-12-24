@@ -1,11 +1,21 @@
 /**
  * Global language registry storage (worker#487).
  *
- * One KV key in PROMPT_OVERRIDES, `__language_registry__`, maps a registry key
- * ("arb", or "ind-dcv" with a variant) to the one org language that owns it.
+ * One KV value per registry key ("arb", or "ind-dcv" with a variant) in
+ * PROMPT_OVERRIDES, under `__language_registry__:<key>`. Each value holds the
+ * one org language that owns the key and the key's unfinished-transfer
+ * cleanup list, so a write to one key can never undo a write to another. The
+ * owner is also stored as the value's KV metadata, so the registry can be
+ * listed with one `list` call (eventually consistent, about 60 s).
+ *
  * Org prompt overrides are stored in the same namespace under the bare org
- * id, so `__language_registry__` is a reserved org id: a middleware on
- * `/api/v1/admin/orgs/:org/*` refuses it before any route touches KV.
+ * id, so `__`-prefixed org ids are reserved: a middleware on
+ * `/api/v1/admin/orgs/:org/*` refuses them before any route touches KV.
+ *
+ * The first version kept the whole registry in one value under
+ * `__language_registry__` (no colon). Only staging ever had it; until
+ * `migrateLegacyRegistry` has split it, registry writes are refused
+ * (`RegistryNotMigratedError`) so no key lives in both places.
  *
  * Reads on the WRITE path are strict: a KV error or a malformed value throws
  * `RegistryUnavailableError` and the route answers 503. Treating a failed read
@@ -16,7 +26,16 @@ import type { Language, OrgLanguages } from '../../types/languages.js';
 import { languageRegistryKey } from '../../types/languages.js';
 import type { RequestLogger } from '../../utils/logger.js';
 
+/** The legacy single-value registry key; see `migrateLegacyRegistry`. */
 export const LANGUAGE_REGISTRY_KV_KEY = '__language_registry__';
+
+/** Prefix of the per-key registry values. */
+export const REGISTRY_KEY_PREFIX = `${LANGUAGE_REGISTRY_KV_KEY}:`;
+
+/** The KV key that stores registry key `key` ("arb" → "__language_registry__:arb"). */
+export function registryKvKey(key: string): string {
+  return `${REGISTRY_KEY_PREFIX}${key}`;
+}
 
 export interface RegistryEntry {
   /** Owning org */
@@ -48,6 +67,29 @@ export interface LanguageRegistry {
   pending: Map<string, RegistryOwner[]>;
 }
 
+/**
+ * A copy an unfinished transfer must unpublish, tagged with the transfer that
+ * recorded it, so a finishing transfer clears only the cleanup it took on and
+ * never another transfer's. Untagged (migrated) entries count as tag "".
+ */
+export interface PendingOwner extends RegistryOwner {
+  transfer?: string;
+}
+
+/** One registry key's stored state: its owner, and any unfinished transfer cleanup. */
+export interface CodeRecord {
+  entry?: RegistryEntry;
+  /** Every copy an unfinished transfer touched (see LanguageRegistry.pending). */
+  pending: PendingOwner[];
+}
+
+interface StoredCode {
+  version: 2;
+  entry?: RegistryEntry;
+  pending?: PendingOwner[];
+}
+
+/** The legacy single value, read only by the migration. */
 interface StoredRegistry {
   version: 1;
   entries: Record<string, RegistryEntry>;
@@ -62,6 +104,14 @@ export class RegistryUnavailableError extends Error {
   ) {
     super(message);
     this.name = 'RegistryUnavailableError';
+  }
+}
+
+/** The legacy single-value registry still exists; writes wait for the migration. */
+export class RegistryNotMigratedError extends RegistryUnavailableError {
+  constructor() {
+    super('The language registry has not been migrated to one value per code yet', 'not_migrated');
+    this.name = 'RegistryNotMigratedError';
   }
 }
 
@@ -92,6 +142,16 @@ function isOwnerList(value: unknown): value is RegistryOwner[] {
   return Array.isArray(value) && value.every(isOwner);
 }
 
+function isPendingList(value: unknown): value is PendingOwner[] {
+  return (
+    isOwnerList(value) &&
+    value.every((o) => {
+      const { transfer } = o as PendingOwner;
+      return transfer === undefined || typeof transfer === 'string';
+    })
+  );
+}
+
 /** The identity and timestamp fields of an entry, checked against its key. */
 function hasValidIdentity(key: string, value: Record<string, unknown>): boolean {
   const { code, variant, updatedAt } = value;
@@ -116,17 +176,92 @@ function isStoredRegistry(value: unknown): value is StoredRegistry {
   return entriesOk && isValidPending(value.pending);
 }
 
-/** The registry, or an empty one when the key does not exist yet. */
-export async function readRegistryStrict(kv: KVNamespace): Promise<LanguageRegistry> {
+function isStoredCode(key: string, value: unknown): value is StoredCode {
+  if (!isPlainObject(value) || value.version !== 2) return false;
+  if (value.entry !== undefined && !isValidEntry(key, value.entry)) return false;
+  return value.pending === undefined || isPendingList(value.pending);
+}
+
+/** The legacy single-value registry, or null once it is gone. Strict, like every write-path read. */
+export async function readLegacyRegistryStrict(kv: KVNamespace): Promise<LanguageRegistry | null> {
   const raw = await readJsonStrict(kv, LANGUAGE_REGISTRY_KV_KEY);
-  if (raw === null) return { entries: new Map(), pending: new Map() };
+  if (raw === null) return null;
   if (!isStoredRegistry(raw)) {
-    throw new RegistryUnavailableError('Language registry is malformed', 'unexpected shape');
+    throw new RegistryUnavailableError('Legacy language registry is malformed', 'unexpected shape');
   }
   return {
     entries: new Map(Object.entries(raw.entries)),
     pending: new Map(Object.entries(raw.pending ?? {})),
   };
+}
+
+/** One key's record, or an empty one when nothing holds the key. */
+export async function readCodeStrict(kv: KVNamespace, key: string): Promise<CodeRecord> {
+  const raw = await readJsonStrict(kv, registryKvKey(key));
+  if (raw === null) return { pending: [] };
+  if (!isStoredCode(key, raw)) {
+    throw new RegistryUnavailableError(`Registry key ${key} is malformed`, 'unexpected shape');
+  }
+  return { ...(raw.entry ? { entry: raw.entry } : {}), pending: raw.pending ?? [] };
+}
+
+/**
+ * Refuse registry writes while the legacy single value still exists, so a key
+ * never has an owner in both places. One strict read; a failed read refuses too.
+ */
+export async function assertRegistryMigrated(kv: KVNamespace): Promise<void> {
+  if ((await readJsonStrict(kv, LANGUAGE_REGISTRY_KV_KEY)) !== null) {
+    throw new RegistryNotMigratedError();
+  }
+}
+
+/** Every registry KV key name (`__language_registry__:<key>`), paged through `list`. */
+async function listRegistryKeys(kv: KVNamespace): Promise<{ name: string; metadata?: unknown }[]> {
+  const keys: { name: string; metadata?: unknown }[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await kv.list({ prefix: REGISTRY_KEY_PREFIX, ...(cursor ? { cursor } : {}) });
+    keys.push(...page.keys);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return keys;
+}
+
+/**
+ * Every registry entry, from one paged `list` and its metadata (no per-key
+ * reads). KV list is eventually consistent, so an entry can be up to about
+ * 60 s behind a write: fine for display and chat lookup, never used to decide
+ * ownership (the write path reads the one key strictly). Keys with only
+ * transfer cleanup carry no metadata and are skipped; malformed metadata is
+ * logged and skipped.
+ */
+export async function listRegistry(
+  kv: KVNamespace,
+  logger: RequestLogger
+): Promise<Map<string, RegistryEntry>> {
+  const entries = new Map<string, RegistryEntry>();
+  for (const { name, metadata } of await listRegistryKeys(kv)) {
+    if (metadata === undefined || metadata === null) continue;
+    const key = name.slice(REGISTRY_KEY_PREFIX.length);
+    if (isValidEntry(key, metadata)) entries.set(key, metadata);
+    else logger.warn('language_registry_bad_metadata', { kv_key: name });
+  }
+  return entries;
+}
+
+/**
+ * The whole registry, every key read strictly (N reads; the check report
+ * only). A failed or malformed read throws: a partial report would hide problems.
+ */
+export async function listRegistryStrict(kv: KVNamespace): Promise<LanguageRegistry> {
+  const registry: LanguageRegistry = { entries: new Map(), pending: new Map() };
+  for (const { name } of await listRegistryKeys(kv)) {
+    const key = name.slice(REGISTRY_KEY_PREFIX.length);
+    const record = await readCodeStrict(kv, key);
+    if (record.entry) registry.entries.set(key, record.entry);
+    if (record.pending.length > 0) registry.pending.set(key, record.pending);
+  }
+  return registry;
 }
 
 /** KV allows one write per second to a key; a faster one fails with 429. */
@@ -137,25 +272,30 @@ function isRateLimited(error: unknown): boolean {
   return /\b429\b|too many requests/i.test(describe(error));
 }
 
+/** A write to one KV key: a put (with optional metadata) or a delete. */
+type KvWrite = { value: string; metadata?: RegistryEntry } | { delete: true };
+
 /**
- * `kv.put` of the value `makeValue` builds, retried (after just over a second,
- * up to 3 times) when KV answers 429 for writing the same key too often.
- * `makeValue` runs again for EVERY attempt, so a caller that re-reads inside
- * it never re-sends a body from before the write that caused the 429. It may
- * return null to skip the write. Each retry is logged; any other error, or a
- * 429 after the last retry, is thrown.
+ * The write `makeWrite` builds, retried (after just over a second, up to 3
+ * times) when KV answers 429 for writing the same key too often. `makeWrite`
+ * runs again for EVERY attempt, so a caller that re-reads inside it never
+ * re-sends a body from before the write that caused the 429. It may return
+ * null to skip the write. Each retry is logged; any other error, or a 429
+ * after the last retry, is thrown.
  */
-async function putWithRetry(
+async function writeWithRetry(
   kv: KVNamespace,
   key: string,
-  makeValue: () => Promise<string | null>,
+  makeWrite: () => Promise<KvWrite | null>,
   logger: RequestLogger
 ): Promise<boolean> {
   for (let attempt = 0; ; attempt++) {
-    const value = await makeValue();
-    if (value === null) return false;
+    const write = await makeWrite();
+    if (write === null) return false;
     try {
-      await kv.put(key, value);
+      if ('delete' in write) await kv.delete(key);
+      else if (write.metadata) await kv.put(key, write.value, { metadata: write.metadata });
+      else await kv.put(key, write.value);
       return true;
     } catch (error) {
       if (!isRateLimited(error) || attempt >= KV_RATE_LIMIT_RETRIES) throw error;
@@ -169,20 +309,45 @@ async function putWithRetry(
   }
 }
 
-export async function writeRegistry(
-  kv: KVNamespace,
-  registry: LanguageRegistry,
-  logger: RequestLogger
-): Promise<void> {
-  const pending = [...registry.pending].filter(([, owners]) => owners.length > 0);
-  const stored: StoredRegistry = {
-    version: 1,
-    entries: Object.fromEntries(registry.entries),
-    ...(pending.length > 0 ? { pending: Object.fromEntries(pending) } : {}),
+/** How a record is stored: deleted when it holds nothing, so `list` shows only live keys. */
+function codeWrite(record: CodeRecord): KvWrite {
+  if (!record.entry && record.pending.length === 0) return { delete: true };
+  const stored: StoredCode = {
+    version: 2,
+    ...(record.entry ? { entry: record.entry } : {}),
+    ...(record.pending.length > 0 ? { pending: record.pending } : {}),
   };
-  const body = JSON.stringify(stored);
-  // The registry blob is the accepted last-write-wins case (#487 decision 1).
-  await putWithRetry(kv, LANGUAGE_REGISTRY_KV_KEY, async () => body, logger);
+  return {
+    value: JSON.stringify(stored),
+    ...(record.entry ? { metadata: record.entry } : {}),
+  };
+}
+
+/**
+ * Change ONE registry key without writing back a stale copy: every attempt,
+ * including each 429 retry, re-reads the key strictly and applies `patch` to
+ * that fresh record. `patch` returns false to skip the write and may throw to
+ * stop. A record left with no entry and no pending cleanup is deleted.
+ * Returns the record as written, or null when nothing was written. Only this
+ * key is written, so a change to one code can never undo a change to another;
+ * two writers of the SAME key within KV's propagation window remain last
+ * write wins (the 409 and the check report cover that).
+ */
+export async function patchCode(
+  kv: KVNamespace,
+  key: string,
+  patch: (record: CodeRecord) => boolean | Promise<boolean>,
+  logger: RequestLogger
+): Promise<CodeRecord | null> {
+  let written: CodeRecord | null = null;
+  const makeWrite = async () => {
+    const record = await readCodeStrict(kv, key);
+    if (!(await patch(record))) return null;
+    written = record;
+    return codeWrite(record);
+  };
+  const wrote = await writeWithRetry(kv, registryKvKey(key), makeWrite, logger);
+  return wrote ? written : null;
 }
 
 const optional = (v: unknown, type: 'string' | 'boolean') => v === undefined || typeof v === type;
@@ -229,13 +394,13 @@ export async function patchOrgLanguages(
   logger: RequestLogger
 ): Promise<OrgLanguages | null> {
   let written: OrgLanguages | null = null;
-  const makeValue = async () => {
+  const makeWrite = async () => {
     const list = await readOrgLanguagesStrict(kv, org);
     if (!patch(list)) return null;
     written = list;
-    return JSON.stringify(list);
+    return { value: JSON.stringify(list) };
   };
-  const wrote = await putWithRetry(kv, `${org}:languages`, makeValue, logger);
+  const wrote = await writeWithRetry(kv, `${org}:languages`, makeWrite, logger);
   return wrote ? written : null;
 }
 

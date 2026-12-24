@@ -10,6 +10,8 @@ import {
 } from '../../src/services/language-registry/claims.js';
 import {
   LANGUAGE_REGISTRY_KV_KEY,
+  REGISTRY_KEY_PREFIX,
+  registryKvKey,
   RegistryUnavailableError,
 } from '../../src/services/language-registry/store.js';
 import {
@@ -19,10 +21,19 @@ import {
 } from '../../src/services/language-registry/transfer-check.js';
 import { createMockLogger } from '../helpers/mock-logger.js';
 import { deleteLanguage } from '../../src/index.js';
+import { migrateLegacyRegistry } from '../../src/services/language-registry/migrate.js';
+import {
+  listRegistry,
+  RegistryNotMigratedError,
+} from '../../src/services/language-registry/store.js';
 
-/** In-memory KV with list() and per-key get/put failure injection. */
+/** The KV key that holds registry key "arb". */
+const ARB = registryKvKey('arb');
+
+/** In-memory KV with list(), metadata and per-key get/write failure injection. */
 class TestKV {
   readonly store = new Map<string, string>();
+  readonly metadata = new Map<string, unknown>();
   failGet = new Set<string>();
   failPut = new Set<string>();
   /** key -> number of puts still allowed before every later put fails */
@@ -35,8 +46,31 @@ class TestKV {
     const v = this.store.get(key);
     return v === undefined ? null : JSON.parse(v);
   }
-  async put(key: string, value: string): Promise<void> {
-    if (this.failPut.has(key)) throw new Error(`put ${key} failed`);
+  /** Runs before a write of a key, once (cleared before it runs); for interleaving tests. */
+  beforeWrite: ((key: string) => Promise<void>) | null = null;
+
+  async put(key: string, value: string, options?: { metadata?: unknown }): Promise<void> {
+    await this.runBeforeWrite(key);
+    this.gateWrite(key, 'put');
+    this.store.set(key, value);
+    if (options?.metadata !== undefined) this.metadata.set(key, options.metadata);
+    else this.metadata.delete(key);
+  }
+  async delete(key: string): Promise<void> {
+    await this.runBeforeWrite(key);
+    this.gateWrite(key, 'delete');
+    this.store.delete(key);
+    this.metadata.delete(key);
+  }
+  private async runBeforeWrite(key: string): Promise<void> {
+    const hook = this.beforeWrite;
+    if (!hook) return;
+    this.beforeWrite = null;
+    await hook(key);
+  }
+  /** A put and a delete count as one write each for failure injection and 429s. */
+  private gateWrite(key: string, verb: string): void {
+    if (this.failPut.has(key)) throw new Error(`${verb} ${key} failed`);
     const limited = this.rateLimited.get(key) ?? 0;
     if (limited > 0) {
       this.rateLimited.set(key, limited - 1);
@@ -44,24 +78,54 @@ class TestKV {
     }
     const allowed = this.failPutAfter.get(key);
     if (allowed !== undefined) {
-      if (allowed <= 0) throw new Error(`put ${key} failed`);
+      if (allowed <= 0) throw new Error(`${verb} ${key} failed`);
       this.failPutAfter.set(key, allowed - 1);
     }
-    this.store.set(key, value);
   }
-  async list(): Promise<{ keys: { name: string }[]; list_complete: true }> {
-    return { keys: [...this.store.keys()].map((name) => ({ name })), list_complete: true };
+  async list(options: { prefix?: string } = {}): Promise<{
+    keys: { name: string; metadata?: unknown }[];
+    list_complete: true;
+  }> {
+    const names = [...this.store.keys()].filter((n) => n.startsWith(options.prefix ?? ''));
+    return {
+      keys: names.map((name) =>
+        this.metadata.has(name) ? { name, metadata: this.metadata.get(name) } : { name }
+      ),
+      list_complete: true,
+    };
   }
   asKV(): KVNamespace {
     return this as unknown as KVNamespace;
   }
+  /** Stored per-key values, by registry key. */
+  private codes(): [string, { entry?: unknown; pending?: unknown }][] {
+    return [...this.store]
+      .filter(([name]) => name.startsWith(REGISTRY_KEY_PREFIX))
+      .map(([name, raw]) => [name.slice(REGISTRY_KEY_PREFIX.length), JSON.parse(raw)]);
+  }
+  /** Stored cleanup lists with their transfer tags. */
+  rawPending(): Record<string, { org: string; language: string; transfer?: string }[]> {
+    return Object.fromEntries(
+      this.codes()
+        .filter(([, v]) => v.pending !== undefined)
+        .map(([key, v]) => [key, v.pending as { org: string; language: string }[]])
+    );
+  }
+  /** Cleanup lists as plain owners, each copy once (tags dropped). */
   pending(): Record<string, { org: string; language: string }[]> {
-    const raw = this.store.get(LANGUAGE_REGISTRY_KV_KEY);
-    return raw ? (JSON.parse(raw).pending ?? {}) : {};
+    return Object.fromEntries(
+      Object.entries(this.rawPending()).map(([key, owners]) => {
+        const unique = new Map(owners.map((o) => [`${o.org}\n${o.language}`, o]));
+        return [key, [...unique.values()].map(({ org, language }) => ({ org, language }))];
+      })
+    );
   }
   registry(): Record<string, { org: string; language: string; label?: string }> {
-    const raw = this.store.get(LANGUAGE_REGISTRY_KV_KEY);
-    return raw ? JSON.parse(raw).entries : {};
+    return Object.fromEntries(
+      this.codes()
+        .filter(([, v]) => v.entry !== undefined)
+        .map(([key, v]) => [key, v.entry as { org: string; language: string; label?: string }])
+    );
   }
   languages(org: string): OrgLanguages {
     return JSON.parse(this.store.get(`${org}:languages`) ?? '{"languages":[]}');
@@ -113,12 +177,13 @@ describe('persistLanguageSave: registry writes', () => {
   });
 
   it('a draft or a language without a code never touches the registry', async () => {
-    kv.failGet.add(LANGUAGE_REGISTRY_KV_KEY); // would throw if read
+    kv.failGet.add(ARB); // would throw if read
+    kv.failGet.add(LANGUAGE_REGISTRY_KV_KEY); // the migration guard would throw if read
     expect(await save('jordan', arabic({ published: false }))).toEqual({ ok: true });
     expect(await save('jordan', { name: 'plain', document: 'd', published: true })).toEqual({
       ok: true,
     });
-    expect(kv.store.has(LANGUAGE_REGISTRY_KV_KEY)).toBe(false);
+    expect([...kv.store.keys()].some((k) => k.startsWith(LANGUAGE_REGISTRY_KV_KEY))).toBe(false);
   });
 
   it('re-saving keeps the claim, and a label edit updates the copy', async () => {
@@ -211,23 +276,26 @@ describe('persistLanguageSave: the publish block (409)', () => {
 describe('persistLanguageSave: failures', () => {
   it('a registry read error throws and writes nothing (never treated as empty)', async () => {
     await save('jordan', arabic());
-    const before = kv.store.get(LANGUAGE_REGISTRY_KV_KEY);
-    kv.failGet.add(LANGUAGE_REGISTRY_KV_KEY);
+    const before = kv.store.get(ARB);
+    kv.failGet.add(registryKvKey('apc'));
     await expect(save('other', arabic({ code: 'apc' }))).rejects.toBeInstanceOf(
       RegistryUnavailableError
     );
-    expect(kv.store.get(LANGUAGE_REGISTRY_KV_KEY)).toBe(before);
+    expect(kv.store.get(ARB)).toBe(before);
+    expect(kv.store.has(registryKvKey('apc'))).toBe(false);
     expect(kv.store.has('other:languages')).toBe(false);
   });
 
   it('a malformed registry is an error, not an empty registry', async () => {
+    const entry = { org: 'x', language: 'y', code: 'arb', updatedAt: new Date().toISOString() };
     for (const bad of [
       { nope: true },
-      { version: 1, entries: [] },
-      { version: 1, entries: { arb: { org: 'x' } } },
-      { version: 1, entries: { apc: { org: 'x', language: 'y', code: 'arb' } } },
+      { version: 1, entries: {} },
+      { version: 2, entry: { org: 'x' } },
+      { version: 2, entry: { ...entry, code: 'apc' } }, // stored under the wrong key
+      { version: 2, entry, pending: { org: 'x' } },
     ]) {
-      kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(bad));
+      kv.store.set(ARB, JSON.stringify(bad));
       await expect(save('jordan', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
     }
   });
@@ -262,7 +330,7 @@ describe('releaseDeletedLanguage', () => {
 
   it('logs, not throws, when the release fails', async () => {
     await save('jordan', arabic());
-    kv.failPut.add(LANGUAGE_REGISTRY_KV_KEY);
+    kv.failPut.add(ARB);
     await releaseDeletedLanguage(kv.asKV(), 'jordan', arabic(), logger);
     expect(logger.warn).toHaveBeenCalledWith(
       'language_registry_release_failed',
@@ -293,7 +361,7 @@ describe('transferRegistryKey: failures and resume', () => {
   it('resumes when pointing the registry fails (old owner still holds the key)', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
-    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 1); // intent ok, point fails
+    kv.failPutAfter.set(ARB, 1); // intent ok, point fails
     const steps: string[] = [];
     await expect(
       transferRegistryKey({
@@ -340,7 +408,7 @@ describe('transferRegistryKey: resume through pending', () => {
   it('a failed point, then a transfer to a different target, unpublishes the first target', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
-    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 1); // intent ok, point fails
+    kv.failPutAfter.set(ARB, 1); // intent ok, point fails
     await expect(run('other', 'msa')).rejects.toThrow();
     expect(kv.languages('other').languages[0]?.published).toBe(true); // published, untracked by entries
     kv.failPutAfter.clear();
@@ -423,7 +491,7 @@ describe('pending transfer cleanup survives saves and later transfers', () => {
 describe('publishing while a transfer is unfinished', () => {
   it('refuses another org until the transfer is re-run', async () => {
     kv.seed('other', arabic({ name: 'msa', published: false }));
-    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 1); // intent ok, point fails
+    kv.failPutAfter.set(ARB, 1); // intent ok, point fails
     const run = () =>
       transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg: 'other', toLanguage: 'msa', logger });
     await expect(run()).rejects.toThrow();
@@ -467,12 +535,12 @@ describe('claim freshness on publish', () => {
   it('rejects entries with a bad updatedAt or variant, and a bad pending list', async () => {
     const entry = { org: 'x', language: 'y', code: 'arb', updatedAt: new Date().toISOString() };
     for (const bad of [
-      { version: 1, entries: { arb: { ...entry, updatedAt: 'never' } } },
-      { version: 1, entries: { arb: { ...entry, variant: 'xyz' } } },
-      { version: 1, entries: {}, pending: { arb: { org: 'x' } } },
-      { version: 1, entries: {}, pending: { arb: [{ org: 'x' }] } },
+      { version: 2, entry: { ...entry, updatedAt: 'never' } },
+      { version: 2, entry: { ...entry, variant: 'xyz' } },
+      { version: 2, pending: { org: 'x' } },
+      { version: 2, pending: [{ org: 'x' }] },
     ]) {
-      kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(bad));
+      kv.store.set(ARB, JSON.stringify(bad));
       await expect(save('jordan', arabic())).rejects.toBeInstanceOf(RegistryUnavailableError);
     }
   });
@@ -525,7 +593,7 @@ describe('full-review fixes', () => {
   it('a failed clear of pending fails the transfer at clear_pending, and a re-run clears it', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
-    kv.failPutAfter.set(LANGUAGE_REGISTRY_KV_KEY, 2); // intent and point ok, clear fails
+    kv.failPutAfter.set(ARB, 2); // intent and point ok, clear fails
     const steps: string[] = [];
     const run = () =>
       transferRegistryKey({
@@ -827,21 +895,21 @@ describe('KV one-write-per-second limit (429)', () => {
   afterEach(() => vi.useRealTimers());
 
   it('retries a rate-limited registry write and logs the retry', async () => {
-    kv.rateLimited.set(LANGUAGE_REGISTRY_KV_KEY, 2);
+    kv.rateLimited.set(ARB, 2);
     const pending = save('jordan', arabic());
     await vi.advanceTimersByTimeAsync(5000);
     expect(await pending).toEqual({ ok: true });
     expect(kv.registry().arb?.org).toBe('jordan');
     expect(logger.warn).toHaveBeenCalledWith(
       'kv_write_rate_limited_retry',
-      expect.objectContaining({ key: LANGUAGE_REGISTRY_KV_KEY, attempt: 2 })
+      expect.objectContaining({ key: ARB, attempt: 2 })
     );
   });
 
   it('a transfer survives back-to-back registry writes being rate limited', async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
-    kv.rateLimited.set(LANGUAGE_REGISTRY_KV_KEY, 1);
+    kv.rateLimited.set(ARB, 1);
     const pending = transferRegistryKey({
       kv: kv.asKV(),
       key: 'arb',
@@ -855,7 +923,7 @@ describe('KV one-write-per-second limit (429)', () => {
   });
 
   it('gives up after three retries', async () => {
-    kv.rateLimited.set(LANGUAGE_REGISTRY_KV_KEY, 4);
+    kv.rateLimited.set(ARB, 4);
     const pending = save('jordan', arabic());
     const settled = pending.catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -863,8 +931,565 @@ describe('KV one-write-per-second limit (429)', () => {
   });
 
   it('does not retry other errors', async () => {
-    kv.failPut.add(LANGUAGE_REGISTRY_KV_KEY);
-    await expect(save('jordan', arabic())).rejects.toThrow('put __language_registry__ failed');
+    kv.failPut.add(ARB);
+    await expect(save('jordan', arabic())).rejects.toThrow('put __language_registry__:arb failed');
     expect(logger.warn).not.toHaveBeenCalledWith('kv_write_rate_limited_retry', expect.anything());
+  });
+});
+
+// ─── One KV value per code (#487, option 3) ────────────────────────────────────
+
+describe('one value per code: a write to one code never undoes another', () => {
+  it("a transfer's clear_pending keeps a claim of another code made meanwhile", async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    let step = '';
+    kv.beforeWrite = null;
+    const pending = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        step = s;
+        // Just before clear_pending writes, another admin publishes a different code.
+        if (s === 'clear_pending') {
+          kv.beforeWrite = async () => {
+            expect(await save('third', arabic({ name: 'levantine', code: 'apc' }))).toEqual({
+              ok: true,
+            });
+          };
+        }
+      },
+    });
+    expect(await pending).toMatchObject({ ok: true });
+    expect(step).toBe('clear_pending');
+    expect(kv.registry().apc).toMatchObject({ org: 'third', language: 'levantine' });
+    expect(kv.registry().arb).toMatchObject({ org: 'other', language: 'msa' });
+    expect(kv.pending().arb).toBeUndefined();
+  });
+
+  it('a release of one code keeps a claim of another code made meanwhile', async () => {
+    await save('jordan', arabic());
+    kv.beforeWrite = async () => {
+      expect(await save('third', arabic({ name: 'levantine', code: 'apc' }))).toEqual({ ok: true });
+    };
+    await releaseDeletedLanguage(kv.asKV(), 'jordan', arabic(), logger);
+    expect(kv.registry().arb).toBeUndefined();
+    expect(kv.registry().apc).toMatchObject({ org: 'third' });
+  });
+});
+
+describe('one value per code: storage shape', () => {
+  it('a claim writes only its own key, with the entry as metadata', async () => {
+    await save('jordan', arabic({ label: 'Arabic' }));
+    const names = [...kv.store.keys()].filter((k) => k.startsWith(LANGUAGE_REGISTRY_KV_KEY));
+    expect(names).toEqual([ARB]);
+    expect(kv.metadata.get(ARB)).toEqual(JSON.parse(kv.store.get(ARB)!).entry);
+    expect(kv.metadata.get(ARB)).toMatchObject({
+      org: 'jordan',
+      language: 'arabic',
+      label: 'Arabic',
+    });
+  });
+
+  it('a release deletes the key when nothing is left, and keeps pending-only values without metadata', async () => {
+    await save('jordan', arabic());
+    await save('jordan', arabic({ published: false }));
+    expect(kv.store.has(ARB)).toBe(false);
+
+    // A pending-only value (entry released, cleanup left) survives a release, without metadata.
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.failPutAfter.set(ARB, 2); // intent and point ok, clear fails
+    await expect(
+      transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg: 'other', toLanguage: 'msa', logger })
+    ).rejects.toThrow();
+    kv.failPutAfter.clear();
+    await releaseDeletedLanguage(kv.asKV(), 'other', arabic({ name: 'msa' }), logger);
+    expect(kv.registry().arb).toBeUndefined();
+    expect(kv.pending().arb?.length).toBeGreaterThan(0);
+    expect(kv.metadata.has(ARB)).toBe(false);
+  });
+});
+
+describe('one value per code: listing and the check report', () => {
+  it('listRegistry builds entries from metadata alone, skipping pending-only keys', async () => {
+    await save('jordan', arabic());
+    await save('third', arabic({ name: 'levantine', code: 'apc' }));
+    kv.store.set(
+      registryKvKey('ajp'),
+      JSON.stringify({ version: 2, pending: [{ org: 'x', language: 'y' }] })
+    );
+    kv.failGet.add(ARB); // listing never reads values
+    kv.failGet.add(registryKvKey('apc'));
+    const entries = await listRegistry(kv.asKV(), logger);
+    expect([...entries.keys()].sort()).toEqual(['apc', 'arb']);
+    expect(entries.get('arb')).toMatchObject({ org: 'jordan', language: 'arabic' });
+  });
+
+  it('listRegistry logs and skips metadata that does not match its key', async () => {
+    await save('jordan', arabic());
+    kv.metadata.set(ARB, { org: 'jordan', language: 'arabic', code: 'apc', updatedAt: 'x' });
+    expect((await listRegistry(kv.asKV(), logger)).size).toBe(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'language_registry_bad_metadata',
+      expect.objectContaining({ kv_key: ARB })
+    );
+  });
+
+  it('the check report reads every key strictly and flags the legacy value', async () => {
+    await save('jordan', arabic());
+    expect((await checkRegistry(kv.asKV())).legacyPresent).toBe(false);
+    kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify({ version: 1, entries: {} }));
+    expect((await checkRegistry(kv.asKV())).legacyPresent).toBe(true);
+    kv.store.delete(LANGUAGE_REGISTRY_KV_KEY);
+    kv.failGet.add(ARB);
+    await expect(checkRegistry(kv.asKV())).rejects.toBeInstanceOf(RegistryUnavailableError);
+  });
+});
+
+const now = new Date().toISOString();
+const legacyEntry = (org: string, language: string, code: string) => ({
+  org,
+  language,
+  code,
+  updatedAt: now,
+});
+const seedLegacy = (value: unknown) =>
+  kv.store.set(LANGUAGE_REGISTRY_KV_KEY, JSON.stringify(value));
+
+describe('legacy single-value registry: the write guard', () => {
+  it('refuses coded saves, deletes and transfers while the legacy value exists', async () => {
+    kv.seed('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    seedLegacy({ version: 1, entries: { arb: legacyEntry('jordan', 'arabic', 'arb') } });
+    await expect(save('other', arabic({ name: 'msa' }))).rejects.toBeInstanceOf(
+      RegistryNotMigratedError
+    );
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    await expect(
+      transferRegistryKey({ kv: kv.asKV(), key: 'arb', toOrg: 'other', toLanguage: 'msa', logger })
+    ).rejects.toBeInstanceOf(RegistryNotMigratedError);
+    const deleted = await deleteLanguage(kv.asKV(), 'jordan', 'arabic', logger);
+    expect(deleted.status).toBe(503);
+    expect(deleted.body).toMatchObject({ code: 'language_registry_not_migrated' });
+    expect(kv.languages('jordan').languages).toHaveLength(1);
+    // A save that holds no key is not blocked.
+    expect(await save('other', { name: 'plain', document: 'd' })).toEqual({ ok: true });
+  });
+});
+
+describe('legacy single-value registry: migration', () => {
+  it('splits entries and pending into per-code keys, then deletes the legacy value', async () => {
+    seedLegacy({
+      version: 1,
+      entries: {
+        arb: legacyEntry('jordan', 'arabic', 'arb'),
+        apc: legacyEntry('third', 'levantine', 'apc'),
+      },
+      pending: { arb: [{ org: 'old', language: 'arabic' }], ajp: [{ org: 'x', language: 'y' }] },
+    });
+    const result = await migrateLegacyRegistry(kv.asKV(), logger);
+    expect(result).toEqual({ legacyFound: true, keys: 3, conflicts: [] });
+    expect(kv.store.has(LANGUAGE_REGISTRY_KV_KEY)).toBe(false);
+    expect(kv.registry()).toMatchObject({
+      arb: { org: 'jordan', language: 'arabic' },
+      apc: { org: 'third', language: 'levantine' },
+    });
+    expect(kv.pending()).toEqual({
+      arb: [{ org: 'old', language: 'arabic' }],
+      ajp: [{ org: 'x', language: 'y' }],
+    });
+    expect(kv.metadata.get(ARB)).toMatchObject({ org: 'jordan' });
+    expect(kv.metadata.has(registryKvKey('ajp'))).toBe(false);
+  });
+
+  it('is idempotent, and a run with nothing to migrate changes nothing', async () => {
+    seedLegacy({ version: 1, entries: { arb: legacyEntry('jordan', 'arabic', 'arb') } });
+    await migrateLegacyRegistry(kv.asKV(), logger);
+    const after = new Map(kv.store);
+    expect(await migrateLegacyRegistry(kv.asKV(), logger)).toEqual({
+      legacyFound: false,
+      keys: 0,
+      conflicts: [],
+    });
+    expect(new Map(kv.store)).toEqual(after);
+  });
+});
+
+describe('legacy single-value registry: migration retries', () => {
+  it('a re-run after a partial failure finishes, and keeps what moved', async () => {
+    seedLegacy({
+      version: 1,
+      entries: {
+        apc: legacyEntry('third', 'levantine', 'apc'),
+        arb: legacyEntry('jordan', 'arabic', 'arb'),
+      },
+    });
+    kv.failPut.add(ARB);
+    await expect(migrateLegacyRegistry(kv.asKV(), logger)).rejects.toThrow();
+    expect(kv.store.has(LANGUAGE_REGISTRY_KV_KEY)).toBe(true); // never deleted before every key is written
+    kv.failPut.clear();
+    expect(await migrateLegacyRegistry(kv.asKV(), logger)).toMatchObject({
+      keys: 2,
+      conflicts: [],
+    });
+    expect(Object.keys(kv.registry()).sort()).toEqual(['apc', 'arb']);
+    expect(kv.store.has(LANGUAGE_REGISTRY_KV_KEY)).toBe(false);
+  });
+});
+
+describe('legacy single-value registry: migration conflicts', () => {
+  it('keeps an existing per-code owner, reports the conflict, and unions pending', async () => {
+    await save('other', arabic({ name: 'msa' })); // per-code owner written first
+    kv.store.set(
+      ARB,
+      JSON.stringify({ ...JSON.parse(kv.store.get(ARB)!), pending: [{ org: 'a', language: 'b' }] })
+    );
+    seedLegacy({
+      version: 1,
+      entries: { arb: legacyEntry('jordan', 'arabic', 'arb') },
+      pending: { arb: [{ org: 'c', language: 'd' }] },
+    });
+    const result = await migrateLegacyRegistry(kv.asKV(), logger);
+    expect(result.conflicts).toEqual([
+      {
+        key: 'arb',
+        kept: { org: 'other', language: 'msa' },
+        legacy: { org: 'jordan', language: 'arabic' },
+      },
+    ]);
+    expect(kv.registry().arb).toMatchObject({ org: 'other', language: 'msa' });
+    expect(kv.pending().arb).toEqual([
+      { org: 'a', language: 'b' },
+      { org: 'c', language: 'd' },
+    ]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'language_registry_migration_conflict',
+      expect.objectContaining({ key: 'arb', kept_org: 'other', legacy_org: 'jordan' })
+    );
+  });
+
+  it('a malformed legacy value stops the migration and deletes nothing', async () => {
+    seedLegacy({ version: 1, entries: { arb: { org: 'x' } } });
+    await expect(migrateLegacyRegistry(kv.asKV(), logger)).rejects.toBeInstanceOf(
+      RegistryUnavailableError
+    );
+    expect(kv.store.has(LANGUAGE_REGISTRY_KV_KEY)).toBe(true);
+  });
+});
+
+/** Edit the stored value of registry key "arb" in place (simulates another writer). */
+function rewriteArb(change: (v: Record<string, unknown>) => void): void {
+  const value = JSON.parse(kv.store.get(ARB)!);
+  change(value);
+  kv.store.set(ARB, JSON.stringify(value));
+}
+
+describe('transfer steps against a fresh read of their key (Codex review)', () => {
+  const run = (onStep: (s: string) => void) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep,
+    });
+  it("clear_pending keeps another transfer's intent recorded meanwhile", async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = await run((s) => {
+      if (s !== 'clear_pending') return;
+      rewriteArb((v) => {
+        v.pending = [...(v.pending as unknown[]), { org: 'fourth', language: 'arabic-4' }];
+      });
+    });
+    expect(outcome).toMatchObject({ ok: true });
+    expect(kv.pending().arb).toEqual([{ org: 'fourth', language: 'arabic-4' }]);
+  });
+
+  it('previous_owner and the cleanup follow an owner change seen by record_intent', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    kv.seed('fourth', arabic());
+    const outcome = await run((s) => {
+      if (s !== 'record_intent') return;
+      rewriteArb((v) => {
+        v.entry = { ...(v.entry as object), org: 'fourth' };
+      });
+    });
+    expect(outcome).toMatchObject({ ok: true, previous: { org: 'fourth', language: 'arabic' } });
+    expect(kv.languages('fourth').languages[0]?.published).toBe(false);
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'other', language: 'msa' });
+    expect(kv.pending().arb).toBeUndefined();
+  });
+});
+
+describe('transfer cleanup is tagged per transfer (Codex review, round 2)', () => {
+  it("clear_pending keeps a later transfer's cleanup even when it names the same copies", async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const later = [
+      { org: 'other', language: 'msa', transfer: 't2' },
+      { org: 'jordan', language: 'arabic', transfer: 't2' },
+    ];
+    const outcome = await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      transferId: 't1',
+      logger,
+      onStep: (s) => {
+        // A second transfer (back to jordan) recorded its intent after this one's step 1.
+        if (s === 'clear_pending')
+          rewriteArb((v) => void (v.pending = [...(v.pending as []), ...later]));
+      },
+    });
+    expect(outcome).toMatchObject({ ok: true });
+    expect(kv.rawPending().arb).toEqual(later);
+    // Its cleanup still blocks other orgs' publishes until that transfer is re-run.
+    expect(await save('third', arabic({ name: 'arabic-3' }))).toMatchObject({
+      ok: false,
+      conflict: { code: 'language_transfer_unfinished' },
+    });
+  });
+
+  it('a re-run clears the cleanup it took on, whoever recorded it', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    rewriteArb(
+      (v) =>
+        void (v.pending = [
+          { org: 'old', language: 'arabic', transfer: 't0' },
+          { org: 'older', language: 'arabic' },
+        ])
+    );
+    expect(
+      await transferRegistryKey({
+        kv: kv.asKV(),
+        key: 'arb',
+        toOrg: 'other',
+        toLanguage: 'msa',
+        logger,
+      })
+    ).toMatchObject({ ok: true });
+    expect(kv.pending().arb).toBeUndefined();
+  });
+});
+
+describe('previous_owner (Codex review, round 2)', () => {
+  it('previous_owner is the current owner, not the last cleanup copy', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa' }));
+    kv.seed('third', arabic({ name: 'arabic-3', published: false }));
+    // An earlier transfer jordan → other published other's copy but never pointed the registry.
+    rewriteArb(
+      (v) =>
+        void (v.pending = [
+          { org: 'jordan', language: 'arabic' },
+          { org: 'other', language: 'msa' },
+        ])
+    );
+    const outcome = await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'third',
+      toLanguage: 'arabic-3',
+      logger,
+    });
+    expect(outcome).toMatchObject({ ok: true, previous: { org: 'jordan', language: 'arabic' } });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
+  });
+});
+
+describe('a transfer superseded by a later one stops (Codex review, round 3)', () => {
+  /** Another transfer took this one's cleanup on and finished: new owner, no cleanup left. */
+  const finishedElsewhere = () =>
+    rewriteArb((v) => {
+      v.entry = { ...(v.entry as object), org: 'third', language: 'arabic-3' };
+      delete v.pending;
+    });
+  const run = (at: string) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        if (s === at) finishedElsewhere();
+      },
+    });
+
+  beforeEach(async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+  });
+
+  it('before publishing: publishes nothing', async () => {
+    await expect(run('publish_target')).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'third' });
+  });
+
+  it('after publishing: records its cleanup again instead of pointing', async () => {
+    await expect(run('point_registry')).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('other').languages[0]?.published).toBe(true);
+    expect(kv.registry().arb).toMatchObject({ org: 'third' }); // not pointed
+    expect(kv.pending().arb).toContainEqual({ org: 'other', language: 'msa' });
+    // The published copy is tracked: other orgs are blocked until a re-run cleans it up.
+    expect(await save('fourth', arabic({ name: 'arabic-4' }))).toMatchObject({
+      ok: false,
+      conflict: { code: 'language_transfer_unfinished' },
+    });
+  });
+});
+
+describe('migration keeps tagged cleanup entries (Codex review, round 3)', () => {
+  it('appends a missing legacy copy even when the per-key list has tagged duplicates', async () => {
+    const tagged = [
+      { org: 'x', language: 'a', transfer: 't1' },
+      { org: 'x', language: 'a', transfer: 't2' },
+    ];
+    kv.store.set(ARB, JSON.stringify({ version: 2, pending: tagged }));
+    kv.store.set(
+      LANGUAGE_REGISTRY_KV_KEY,
+      JSON.stringify({ version: 1, entries: {}, pending: { arb: [{ org: 'y', language: 'b' }] } })
+    );
+    await migrateLegacyRegistry(kv.asKV(), logger);
+    expect(kv.rawPending().arb).toEqual([...tagged, { org: 'y', language: 'b' }]);
+  });
+});
+
+describe('a transfer superseded after pointing stops before cleanup (Codex verification pass)', () => {
+  it('never unpublishes the new owner of a later transfer', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        // A later transfer back to jordan took this one's cleanup on and finished.
+        if (s !== 'unpublish_previous') return;
+        rewriteArb((v) => {
+          v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+          delete v.pending;
+        });
+      },
+    });
+    await expect(outcome).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan' });
+  });
+});
+
+describe('a transfer whose key was re-pointed by a later one stops before cleanup (final Codex pass)', () => {
+  it('never unpublishes the owner a later transfer pointed at, even while its tag is still recorded', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        // A later transfer back to jordan pointed the key but has not cleared pending yet.
+        if (s !== 'unpublish_previous') return;
+        rewriteArb((v) => {
+          v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+        });
+      },
+    });
+    await expect(outcome).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.pending().arb).toContainEqual({ org: 'other', language: 'msa' });
+  });
+});
+
+describe('clear_pending keeps cleanup once another transfer re-pointed the key', () => {
+  it('stops with transfer_superseded and clears nothing', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        if (s !== 'clear_pending') return;
+        rewriteArb((v) => {
+          v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+        });
+      },
+    });
+    await expect(outcome).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.pending().arb).toEqual(
+      expect.arrayContaining([
+        { org: 'jordan', language: 'arabic' },
+        { org: 'other', language: 'msa' },
+      ])
+    );
+  });
+});
+
+describe('a later transfer that recorded intent takes this one over (George review, bench round 2)', () => {
+  /** A later transfer t2 back to jordan absorbed t1's cleanup and (optionally) pointed the key. */
+  const laterTransfer = (point: boolean) =>
+    rewriteArb((v) => {
+      v.pending = [
+        ...(v.pending as []),
+        { org: 'other', language: 'msa', transfer: 't2' },
+        { org: 'jordan', language: 'arabic', transfer: 't2' },
+      ];
+      if (point) v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+    });
+  const run = (at: string, point: boolean) =>
+    transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      transferId: 't1',
+      logger,
+      onStep: (s) => {
+        if (s === at) laterTransfer(point);
+      },
+    });
+
+  beforeEach(async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+  });
+
+  it('at point_registry: never steals the key back, and leaves the later owner published', async () => {
+    await expect(run('point_registry', true)).rejects.toMatchObject({
+      detail: 'transfer_superseded',
+    });
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan', language: 'arabic' });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.rawPending().arb).toContainEqual({
+      org: 'jordan',
+      language: 'arabic',
+      transfer: 't2',
+    });
+  });
+
+  it('at publish_target: publishes nothing', async () => {
+    await expect(run('publish_target', false)).rejects.toMatchObject({
+      detail: 'transfer_superseded',
+    });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan' });
   });
 });
