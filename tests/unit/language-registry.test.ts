@@ -1415,3 +1415,30 @@ describe('a transfer whose key was re-pointed by a later one stops before cleanu
     expect(kv.pending().arb).toContainEqual({ org: 'other', language: 'msa' });
   });
 });
+
+describe('clear_pending keeps cleanup once another transfer re-pointed the key', () => {
+  it('stops with transfer_superseded and clears nothing', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        if (s !== 'clear_pending') return;
+        rewriteArb((v) => {
+          v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+        });
+      },
+    });
+    await expect(outcome).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.pending().arb).toEqual(
+      expect.arrayContaining([
+        { org: 'jordan', language: 'arabic' },
+        { org: 'other', language: 'msa' },
+      ])
+    );
+  });
+});

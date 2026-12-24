@@ -281,13 +281,19 @@ async function recordIntent(input: TransferInput, state: TransferState): Promise
 async function clearPending(input: TransferInput, state: TransferState): Promise<void> {
   input.onStep?.('clear_pending');
   const done = (o: PendingOwner) => o.transfer === state.transferId || state.absorbed.has(tagOf(o));
+  let pointedElsewhere = false;
   const patch = (record: CodeRecord) => {
+    // Another transfer re-pointed the key: its copies are not this one's to
+    // stop tracking. Keep everything (a re-run clears it) and stop.
+    pointedElsewhere = !pointsAt(record.entry, input.toOrg, input.toLanguage);
+    if (pointedElsewhere) return false;
     const left = record.pending.filter((o) => !done(o));
     if (left.length === record.pending.length) return false;
     record.pending = left;
     return true;
   };
   await patchCode(input.kv, input.key, patch, input.logger);
+  if (pointedElsewhere) throw superseded(input);
 }
 
 /**
