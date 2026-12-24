@@ -34,11 +34,14 @@ import {
   releaseDeletedLanguage,
 } from './services/language-registry/claims.js';
 import {
+  assertRegistryMigrated,
+  heldKey,
+  listRegistry,
   patchOrgLanguages,
   readOrgLanguagesStrict,
-  readRegistryStrict,
   RegistryUnavailableError,
 } from './services/language-registry/store.js';
+import { migrateLegacyRegistry } from './services/language-registry/migrate.js';
 import {
   checkRegistry,
   isRegistryKey,
@@ -1725,6 +1728,10 @@ async function saveLanguage(
       // prettier-ignore
       return { status: 409, body: { code: 'language_changed', error: 'This language was changed by someone else during the save; nothing was saved. Reload it and try again.' } };
     }
+    if (error instanceof RegistryUnavailableError && error.detail === 'not_migrated') {
+      logger.error('admin_action', error, { action: 'upsert_language', org, detail: error.detail });
+      return { status: 503, body: notMigratedBody('nothing was saved') };
+    }
     if (error instanceof RegistryUnavailableError) {
       logger.error('admin_action', error, { action: 'upsert_language', org, detail: error.detail });
       // prettier-ignore
@@ -1768,6 +1775,10 @@ export async function deleteLanguage(
     return true;
   };
   try {
+    // A coded, published language releases a registry key after the list write;
+    // refuse before the write while the legacy registry is unmigrated (#487).
+    const current = (await readOrgLanguagesStrict(kv, org)).languages;
+    if (heldKey(current.find((l) => l.name === languageName))) await assertRegistryMigrated(kv);
     const written = await patchOrgLanguages(kv, org, patch, logger);
     if (isDefault) {
       // prettier-ignore
@@ -1783,6 +1794,9 @@ export async function deleteLanguage(
     return { status: 200, body: { org, languages, message: 'Language deleted' } };
   } catch (error) {
     logger.error('admin_action', error, { action: 'delete_language', org });
+    if (error instanceof RegistryUnavailableError && error.detail === 'not_migrated') {
+      return { status: 503, body: notMigratedBody('nothing was deleted') };
+    }
     const status = error instanceof RegistryUnavailableError ? 503 : 500;
     return { status, body: { error: 'Failed to delete language from storage' } };
   }
@@ -1876,14 +1890,24 @@ app.get('/api/v1/admin/language-registry', async (c) => {
   const logger = c.get('logger');
   const check = c.req.query('check') === 'true';
   try {
-    const registry = await readRegistryStrict(c.env.PROMPT_OVERRIDES);
-    const entries = [...registry.entries].map(([key, entry]) => ({ key, ...entry }));
+    // From list metadata: may lag a write by about 60 s (KV list is eventually
+    // consistent). Ownership decisions never use it; they read the one key.
+    const registry = await listRegistry(c.env.PROMPT_OVERRIDES, logger);
+    const entries = [...registry]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, entry]) => ({ key, ...entry }));
     const report = check ? await checkRegistry(c.env.PROMPT_OVERRIDES) : null;
     // prettier-ignore
     logger.log('admin_action', { action: 'list_language_registry', count: entries.length, check, problem_count: report?.problems.length ?? null });
     return c.json({
       entries,
-      ...(report ? { problems: report.problems, scanned_orgs: report.scannedOrgs } : {}),
+      ...(report
+        ? {
+            problems: report.problems,
+            scanned_orgs: report.scannedOrgs,
+            legacy_registry_present: report.legacyPresent,
+          }
+        : {}),
     });
   } catch (error) {
     // prettier-ignore
@@ -1926,17 +1950,80 @@ app.post('/api/v1/admin/language-registry/:key/transfer', async (c) => {
       key,
       failed_step: step,
     });
-    const status = error instanceof RegistryUnavailableError ? 503 : 500;
+    const { status, body } = transferErrorResponse(key, step, error);
+    return c.json(body, status);
+  }
+});
+
+/** The response for a transfer that threw at `step`. */
+function transferErrorResponse(
+  key: string,
+  step: TransferStep | 'read',
+  error: unknown
+): { status: 409 | 500 | 503; body: object } {
+  if (!(error instanceof RegistryUnavailableError)) {
+    return {
+      status: 500,
+      body: {
+        error: `Transfer stopped at step '${step}'. Run it again to finish.`,
+        failed_step: step,
+      },
+    };
+  }
+  if (error.detail === 'not_migrated') {
+    return { status: 503, body: notMigratedBody('nothing was transferred') };
+  }
+  if (error.detail === 'target_changed') {
+    // Re-running would 404 or 400; finishing means transferring to a language that has the code.
     // prettier-ignore
-    if (error instanceof RegistryUnavailableError && error.detail === 'target_changed') {
-      // Re-running would 404 or 400; finishing means transferring to a language that has the code.
-      // prettier-ignore
-      return c.json({ error: `The target language was deleted or its code changed during the transfer. Transfer ${key} to a language that has that code to finish (the code stays blocked until then).`, failed_step: step, code: 'transfer_target_changed' }, 409);
-    }
-    return c.json(
-      { error: `Transfer stopped at step '${step}'. Run it again to finish.`, failed_step: step },
-      status
-    );
+    return { status: 409, body: { error: `The target language was deleted or its code changed during the transfer. Transfer ${key} to a language that has that code to finish (the code stays blocked until then).`, failed_step: step, code: 'transfer_target_changed' } };
+  }
+  return {
+    status: 503,
+    body: {
+      error: `Transfer stopped at step '${step}'. Run it again to finish.`,
+      failed_step: step,
+    },
+  };
+}
+
+/** The 503 body while the legacy single-value registry is unmigrated (#487). */
+function notMigratedBody(what: string): { error: string; code: string } {
+  return {
+    error: `The language registry is being migrated to one value per code; ${what}. Try again shortly.`,
+    code: 'language_registry_not_migrated',
+  };
+}
+
+/** Environments where the one-time registry migration may run (#487: staging only). */
+const REGISTRY_MIGRATION_ENVIRONMENTS: ReadonlySet<string> = new Set(['staging', 'test']);
+
+// One-time split of the legacy single-value registry into one value per code
+// (#487, option 3). Only staging ever had the legacy value, so every other
+// environment refuses. Idempotent; a run with nothing to migrate says so.
+app.post('/api/v1/admin/language-registry/migrate', async (c) => {
+  const logger = c.get('logger');
+  if (!REGISTRY_MIGRATION_ENVIRONMENTS.has(c.env.ENVIRONMENT)) {
+    // prettier-ignore
+    logger.warn('admin_action', { action: 'migrate_language_registry', rejected: 'environment', environment: c.env.ENVIRONMENT });
+    // prettier-ignore
+    return c.json({ error: 'The registry migration runs on staging only', code: 'migration_not_allowed' }, 403);
+  }
+  try {
+    const result = await migrateLegacyRegistry(c.env.PROMPT_OVERRIDES, logger);
+    // prettier-ignore
+    logger.log('admin_action', { action: 'migrate_language_registry', legacy_found: result.legacyFound, keys: result.keys, conflicts: result.conflicts.length });
+    return c.json({
+      legacy_found: result.legacyFound,
+      keys: result.keys,
+      conflicts: result.conflicts,
+      message: result.legacyFound ? 'Language registry migrated' : 'Nothing to migrate',
+    });
+  } catch (error) {
+    // prettier-ignore
+    logger.error('admin_action', error, { action: 'migrate_language_registry', detail: error instanceof RegistryUnavailableError ? error.detail : undefined });
+    // prettier-ignore
+    return c.json({ error: 'The migration stopped before finishing; nothing was deleted. Run it again.' }, 503);
   }
 });
 

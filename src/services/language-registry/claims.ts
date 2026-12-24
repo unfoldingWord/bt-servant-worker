@@ -13,26 +13,28 @@
  * whose target is no longer a published language with that key takes it over
  * and logs `language_registry_stale_claim`.
  *
- * KV has no transactions, so two publishes within KV's propagation window can
- * still race (last write wins). The super-admin check report makes that
- * visible instead of silent.
+ * Every registry write touches only its own key's value (one KV value per
+ * code), and re-reads that value on every attempt, re-checking the conflict
+ * against the fresh read. KV has no transactions, so two publishes of the SAME
+ * key within KV's propagation window can still race (last write wins). The
+ * super-admin check report makes that visible instead of silent.
  */
 import type { Language, OrgLanguages } from '../../types/languages.js';
 import type { RequestLogger } from '../../utils/logger.js';
 import { languageCodeName } from '../../utils/language-codes.js';
 import {
+  assertRegistryMigrated,
+  CodeRecord,
   entryFor,
   entryIsFresh,
   entryIsLive,
   heldKey,
-  LanguageRegistry,
+  patchCode,
   pointsAt,
   readOrgLanguagesStrict,
-  readRegistryStrict,
   RegistryEntry,
   RegistryUnavailableError,
   patchOrgLanguages,
-  writeRegistry,
 } from './store.js';
 
 /**
@@ -115,7 +117,7 @@ async function findConflict(
 }
 
 /**
- * While a transfer of `key` has cleanup left (`registry.pending`), only the
+ * While a transfer of `key` has cleanup left (`record.pending`), only the
  * language the registry names may save as a holder of the key. Anyone else's
  * publish would add a copy the transfer does not know about, so it is refused
  * until a super admin re-runs the transfer.
@@ -123,11 +125,11 @@ async function findConflict(
 function unfinishedTransfer(
   input: SaveInput,
   key: string,
-  registry: LanguageRegistry
+  record: CodeRecord
 ): CodeOwnedConflict | null {
-  const pending = registry.pending.get(key);
-  if (!pending || pending.length === 0) return null;
-  if (pointsAt(registry.entries.get(key), input.org, input.after.name)) return null;
+  const { pending } = record;
+  if (pending.length === 0) return null;
+  if (pointsAt(record.entry, input.org, input.after.name)) return null;
   const last = pending.at(-1)!;
   return {
     code: 'language_transfer_unfinished',
@@ -148,31 +150,41 @@ function entryCurrent(entry: RegistryEntry | undefined, input: SaveInput, key: s
   return pointsAt(entry, input.org, input.after.name) && entry?.label === input.after.label;
 }
 
+type ClaimResult = { claimed: boolean } | { conflict: CodeOwnedConflict };
+
 /**
  * Claim `key` for the saved language. Returns whether this call newly took
  * the key (so a failed list write knows to give it back), or the conflict.
+ * The conflict check runs on the FRESH read inside the write (every attempt),
+ * so an entry written by someone else since any earlier read is never
+ * overwritten.
  */
-async function claimKey(
-  input: SaveInput,
-  registry: LanguageRegistry,
-  key: string
-): Promise<{ claimed: boolean } | { conflict: CodeOwnedConflict }> {
-  const entry = registry.entries.get(key);
-  const conflict =
-    unfinishedTransfer(input, key, registry) ?? (await findConflict(input, key, entry));
-  if (conflict) return { conflict };
-  if (entryCurrent(entry, input, key)) return { claimed: false };
-  const wasOurs = pointsAt(entry, input.org, input.after.name);
-  const now = input.now ?? new Date();
-  registry.entries.set(key, entryFor(input.org, input.after, now));
-  await writeRegistry(input.kv, registry, input.logger);
-  return { claimed: !wasOurs };
+async function claimKey(input: SaveInput, key: string): Promise<ClaimResult> {
+  let result: ClaimResult = { claimed: false };
+  const patch = async (record: CodeRecord) => {
+    const conflict =
+      unfinishedTransfer(input, key, record) ?? (await findConflict(input, key, record.entry));
+    if (conflict) {
+      result = { conflict };
+      return false;
+    }
+    if (entryCurrent(record.entry, input, key)) {
+      result = { claimed: false };
+      return false;
+    }
+    result = { claimed: !pointsAt(record.entry, input.org, input.after.name) };
+    record.entry = entryFor(input.org, input.after, input.now ?? new Date());
+    return true;
+  };
+  await patchCode(input.kv, key, patch, input.logger);
+  return result;
 }
 
 /**
- * Remove `key` if it still points at `org`'s `language`. Re-reads the registry
- * first. Failures are logged, not thrown: a leftover entry is stale and heals
- * on the next publish of that key.
+ * Remove `key` if it still points at `org`'s `language` (checked on a fresh
+ * read of the key). Its transfer cleanup, if any, is kept. Failures are
+ * logged, not thrown: a leftover entry is stale and heals on the next publish
+ * of that key.
  */
 export async function releaseKey(
   kv: KVNamespace,
@@ -182,10 +194,12 @@ export async function releaseKey(
   logger: RequestLogger
 ): Promise<void> {
   try {
-    const registry = await readRegistryStrict(kv);
-    if (!pointsAt(registry.entries.get(key), org, language)) return;
-    registry.entries.delete(key);
-    await writeRegistry(kv, registry, logger);
+    const patch = (record: CodeRecord) => {
+      if (!pointsAt(record.entry, org, language)) return false;
+      delete record.entry;
+      return true;
+    };
+    if (!(await patchCode(kv, key, patch, logger))) return;
     logger.log('language_registry_released', { key, org, language });
   } catch (error) {
     logger.warn('language_registry_release_failed', {
@@ -288,9 +302,9 @@ export async function persistLanguageSave(input: SaveInput): Promise<SaveOutcome
   const oldKey = heldKey(input.before);
   const newKey = heldKey(input.after);
   let claimed = false;
+  if (oldKey || newKey) await assertRegistryMigrated(input.kv);
   if (newKey) {
-    const registry = await readRegistryStrict(input.kv);
-    const result = await claimKey(input, registry, newKey);
+    const result = await claimKey(input, newKey);
     if ('conflict' in result) return { ok: false, conflict: result.conflict };
     claimed = result.claimed;
   }
