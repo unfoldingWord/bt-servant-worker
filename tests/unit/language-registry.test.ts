@@ -1366,3 +1366,28 @@ describe('migration keeps tagged cleanup entries (Codex review, round 3)', () =>
     expect(kv.rawPending().arb).toEqual([...tagged, { org: 'y', language: 'b' }]);
   });
 });
+
+describe('a transfer superseded after pointing stops before cleanup (Codex verification pass)', () => {
+  it('never unpublishes the new owner of a later transfer', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const outcome = transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      logger,
+      onStep: (s) => {
+        // A later transfer back to jordan took this one's cleanup on and finished.
+        if (s !== 'unpublish_previous') return;
+        rewriteArb((v) => {
+          v.entry = { ...(v.entry as object), org: 'jordan', language: 'arabic' };
+          delete v.pending;
+        });
+      },
+    });
+    await expect(outcome).rejects.toMatchObject({ detail: 'transfer_superseded' });
+    expect(kv.languages('jordan').languages[0]?.published).toBe(true);
+    expect(kv.registry().arb).toMatchObject({ org: 'jordan' });
+  });
+});
