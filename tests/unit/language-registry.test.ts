@@ -103,11 +103,21 @@ class TestKV {
       .filter(([name]) => name.startsWith(REGISTRY_KEY_PREFIX))
       .map(([name, raw]) => [name.slice(REGISTRY_KEY_PREFIX.length), JSON.parse(raw)]);
   }
-  pending(): Record<string, { org: string; language: string }[]> {
+  /** Stored cleanup lists with their transfer tags. */
+  rawPending(): Record<string, { org: string; language: string; transfer?: string }[]> {
     return Object.fromEntries(
       this.codes()
         .filter(([, v]) => v.pending !== undefined)
         .map(([key, v]) => [key, v.pending as { org: string; language: string }[]])
+    );
+  }
+  /** Cleanup lists as plain owners, each copy once (tags dropped). */
+  pending(): Record<string, { org: string; language: string }[]> {
+    return Object.fromEntries(
+      Object.entries(this.rawPending()).map(([key, owners]) => {
+        const unique = new Map(owners.map((o) => [`${o.org}\n${o.language}`, o]));
+        return [key, [...unique.values()].map(({ org, language }) => ({ org, language }))];
+      })
     );
   }
   registry(): Record<string, { org: string; language: string; label?: string }> {
@@ -1171,6 +1181,13 @@ describe('legacy single-value registry: migration conflicts', () => {
   });
 });
 
+/** Edit the stored value of registry key "arb" in place (simulates another writer). */
+function rewriteArb(change: (v: Record<string, unknown>) => void): void {
+  const value = JSON.parse(kv.store.get(ARB)!);
+  change(value);
+  kv.store.set(ARB, JSON.stringify(value));
+}
+
 describe('transfer steps against a fresh read of their key (Codex review)', () => {
   const run = (onStep: (s: string) => void) =>
     transferRegistryKey({
@@ -1181,12 +1198,6 @@ describe('transfer steps against a fresh read of their key (Codex review)', () =
       logger,
       onStep,
     });
-  const rewriteArb = (change: (v: Record<string, unknown>) => void) => {
-    const value = JSON.parse(kv.store.get(ARB)!);
-    change(value);
-    kv.store.set(ARB, JSON.stringify(value));
-  };
-
   it("clear_pending keeps another transfer's intent recorded meanwhile", async () => {
     await save('jordan', arabic());
     kv.seed('other', arabic({ name: 'msa', published: false }));
@@ -1215,5 +1226,84 @@ describe('transfer steps against a fresh read of their key (Codex review)', () =
     expect(kv.languages('jordan').languages[0]?.published).toBe(false);
     expect(kv.registry().arb).toMatchObject({ org: 'other', language: 'msa' });
     expect(kv.pending().arb).toBeUndefined();
+  });
+});
+
+describe('transfer cleanup is tagged per transfer (Codex review, round 2)', () => {
+  it("clear_pending keeps a later transfer's cleanup even when it names the same copies", async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    const later = [
+      { org: 'other', language: 'msa', transfer: 't2' },
+      { org: 'jordan', language: 'arabic', transfer: 't2' },
+    ];
+    const outcome = await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'other',
+      toLanguage: 'msa',
+      transferId: 't1',
+      logger,
+      onStep: (s) => {
+        // A second transfer (back to jordan) recorded its intent after this one's step 1.
+        if (s === 'clear_pending')
+          rewriteArb((v) => void (v.pending = [...(v.pending as []), ...later]));
+      },
+    });
+    expect(outcome).toMatchObject({ ok: true });
+    expect(kv.rawPending().arb).toEqual(later);
+    // Its cleanup still blocks other orgs' publishes until that transfer is re-run.
+    expect(await save('third', arabic({ name: 'arabic-3' }))).toMatchObject({
+      ok: false,
+      conflict: { code: 'language_transfer_unfinished' },
+    });
+  });
+
+  it('a re-run clears the cleanup it took on, whoever recorded it', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa', published: false }));
+    rewriteArb(
+      (v) =>
+        void (v.pending = [
+          { org: 'old', language: 'arabic', transfer: 't0' },
+          { org: 'older', language: 'arabic' },
+        ])
+    );
+    expect(
+      await transferRegistryKey({
+        kv: kv.asKV(),
+        key: 'arb',
+        toOrg: 'other',
+        toLanguage: 'msa',
+        logger,
+      })
+    ).toMatchObject({ ok: true });
+    expect(kv.pending().arb).toBeUndefined();
+  });
+});
+
+describe('previous_owner (Codex review, round 2)', () => {
+  it('previous_owner is the current owner, not the last cleanup copy', async () => {
+    await save('jordan', arabic());
+    kv.seed('other', arabic({ name: 'msa' }));
+    kv.seed('third', arabic({ name: 'arabic-3', published: false }));
+    // An earlier transfer jordan → other published other's copy but never pointed the registry.
+    rewriteArb(
+      (v) =>
+        void (v.pending = [
+          { org: 'jordan', language: 'arabic' },
+          { org: 'other', language: 'msa' },
+        ])
+    );
+    const outcome = await transferRegistryKey({
+      kv: kv.asKV(),
+      key: 'arb',
+      toOrg: 'third',
+      toLanguage: 'arabic-3',
+      logger,
+    });
+    expect(outcome).toMatchObject({ ok: true, previous: { org: 'jordan', language: 'arabic' } });
+    expect(kv.languages('other').languages[0]?.published).toBe(false);
+    expect(kv.languages('jordan').languages[0]?.published).toBe(false);
   });
 });

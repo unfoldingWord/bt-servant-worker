@@ -67,17 +67,26 @@ export interface LanguageRegistry {
   pending: Map<string, RegistryOwner[]>;
 }
 
+/**
+ * A copy an unfinished transfer must unpublish, tagged with the transfer that
+ * recorded it, so a finishing transfer clears only the cleanup it took on and
+ * never another transfer's. Untagged (migrated) entries count as tag "".
+ */
+export interface PendingOwner extends RegistryOwner {
+  transfer?: string;
+}
+
 /** One registry key's stored state: its owner, and any unfinished transfer cleanup. */
 export interface CodeRecord {
   entry?: RegistryEntry;
   /** Every copy an unfinished transfer touched (see LanguageRegistry.pending). */
-  pending: RegistryOwner[];
+  pending: PendingOwner[];
 }
 
 interface StoredCode {
   version: 2;
   entry?: RegistryEntry;
-  pending?: RegistryOwner[];
+  pending?: PendingOwner[];
 }
 
 /** The legacy single value, read only by the migration. */
@@ -133,6 +142,16 @@ function isOwnerList(value: unknown): value is RegistryOwner[] {
   return Array.isArray(value) && value.every(isOwner);
 }
 
+function isPendingList(value: unknown): value is PendingOwner[] {
+  return (
+    isOwnerList(value) &&
+    value.every((o) => {
+      const { transfer } = o as PendingOwner;
+      return transfer === undefined || typeof transfer === 'string';
+    })
+  );
+}
+
 /** The identity and timestamp fields of an entry, checked against its key. */
 function hasValidIdentity(key: string, value: Record<string, unknown>): boolean {
   const { code, variant, updatedAt } = value;
@@ -160,7 +179,7 @@ function isStoredRegistry(value: unknown): value is StoredRegistry {
 function isStoredCode(key: string, value: unknown): value is StoredCode {
   if (!isPlainObject(value) || value.version !== 2) return false;
   if (value.entry !== undefined && !isValidEntry(key, value.entry)) return false;
-  return value.pending === undefined || isOwnerList(value.pending);
+  return value.pending === undefined || isPendingList(value.pending);
 }
 
 /** The legacy single-value registry, or null once it is gone. Strict, like every write-path read. */
