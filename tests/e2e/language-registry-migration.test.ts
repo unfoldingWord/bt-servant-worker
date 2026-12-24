@@ -192,3 +192,32 @@ describe('registry writes while the legacy value exists', () => {
     expect(body.legacy_registry_present).toBe(false);
   });
 });
+
+/**
+ * codeWrite clears a key's listed owner by writing the record again without
+ * metadata (a released code with cleanup still pending). That relies on a put
+ * without metadata replacing the old metadata rather than keeping it, which
+ * the unit fakes only assume. This checks it against the workerd KV the e2e
+ * suite runs on. The key is unique to this test and removed afterwards.
+ */
+describe('KV metadata on a rewrite (the runtime the registry listing relies on)', () => {
+  it('drops metadata when a key is written again without it', async () => {
+    const kv = env.PROMPT_OVERRIDES;
+    const key = `__language_registry__:e2e-metadata-${crypto.randomUUID()}`;
+    try {
+      await kv.put(key, '{"version":2}', { metadata: { org: 'jordan', language: 'arabic' } });
+      expect((await kv.getWithMetadata(key)).metadata).toEqual({
+        org: 'jordan',
+        language: 'arabic',
+      });
+      await kv.put(key, '{"version":2,"pending":[]}');
+      const { metadata } = await kv.getWithMetadata(key);
+      expect(metadata).toBeNull();
+      const { keys } = await kv.list({ prefix: key });
+      expect(keys).toHaveLength(1);
+      expect(keys[0]?.metadata).toBeUndefined();
+    } finally {
+      await kv.delete(key);
+    }
+  });
+});
