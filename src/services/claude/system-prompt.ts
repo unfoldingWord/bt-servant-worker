@@ -6,7 +6,7 @@ import { ChatCaller, ChatHistoryEntry } from '../../types/engine.js';
 import { isPartnerCaller } from '../../utils/chat-validation.js';
 import { PromptSlot } from '../../types/prompt-overrides.js';
 import { toSingleLine } from '../../types/single-line.js';
-import { UnmatchedTrigger } from '../classifier/index.js';
+import { RegistryChoice, UnmatchedTrigger } from '../classifier/index.js';
 import { generateToolCatalog, ToolCatalog } from '../mcp/index.js';
 
 /**
@@ -322,6 +322,20 @@ const KIND_LABEL_PLURAL: Record<UnmatchedTrigger['kind'], string> = {
 };
 
 /**
+ * worker#487: an `@name` that matched several published languages in the
+ * global registry. This one is a clear routing attempt, so the model always
+ * asks the user to pick; nothing was applied this turn.
+ */
+function formatRegistryChoices(rawToken: string, choices: RegistryChoice[]): string {
+  const list = choices.map((c) => `\`@${c.key}\` ${c.label || c.language} (${c.org})`).join('; ');
+  return (
+    `- "@${rawToken}" matches several published languages: ${list}. No language was ` +
+    `switched. Ask the user which one they want, and tell them to send its code ` +
+    `(for example \`@${choices[0]?.key ?? ''}\`) to switch. Then answer their question.`
+  );
+}
+
+/**
  * Inject the unrecognized-triggers directive so the orchestrator can compose
  * a contextual "did you mean…" reply for tokens the deterministic classifier
  * could not resolve. Only emitted when at least one token failed to match.
@@ -357,6 +371,10 @@ function pushUnmatchedTriggersSection(
   for (const t of unmatchedTriggers) {
     const sigil = KIND_SIGIL[t.kind];
     const optionsLabel = KIND_LABEL_PLURAL[t.kind];
+    if (t.registryCandidates && t.registryCandidates.length > 0) {
+      lines.push(formatRegistryChoices(t.rawToken, t.registryCandidates));
+      continue;
+    }
     lines.push(
       `- Unrecognized ${sigil}${t.kind}: "${t.rawToken}". Available ${optionsLabel}: ${formatAvailableOptions(t.availableOptions)}.`
     );
