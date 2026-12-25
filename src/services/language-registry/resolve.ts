@@ -132,8 +132,10 @@ export function matchRegistryName(
 }
 
 /**
- * Resolve an `@token` the request org did not match. A key-shaped token is
- * tried as a key first (`@ewe` can be a code or a name), then as a name.
+ * Resolve an `@token` the request org did not match. A key-shaped token
+ * (`@arb`, `@ind-dcv`) is a code and is resolved by that key only: it never
+ * falls through to name matching, so it can never select (and save) a
+ * language with a different code than the one typed.
  */
 export async function resolveRegistryToken(
   kv: KVNamespace,
@@ -143,7 +145,7 @@ export async function resolveRegistryToken(
   const lower = token.toLowerCase();
   if (isRegistryKeyShape(lower)) {
     const match = await resolveRegistryKey(kv, lower, logger);
-    if (match) return { kind: 'resolved', match };
+    return match ? { kind: 'resolved', match } : { kind: 'none' };
   }
   const candidates = matchRegistryName(lower, await listRegistry(kv, logger));
   if (candidates.length > 1) return { kind: 'choices', candidates };

@@ -156,15 +156,17 @@ describe('resolveRegistryToken: codes and names', () => {
 });
 
 describe('resolveRegistryToken: fallbacks', () => {
-  it('tries a key-shaped token as a name when no one owns that key', async () => {
+  it('resolves a key-shaped token by key only, never as a name (Codex review)', async () => {
     const kv = new MemKV();
-    // `@ewe` is shaped like a code, but no one owns the key `ewe`; a language labelled Ewe exists.
+    // `@ewe` is shaped like a code; no one owns `ewe`, but a language labelled Ewe has code gej.
     own(kv, 'gej', entry('ghana', 'gen-ewe', 'gej', 'Ewe'));
-    expect(await resolveRegistryToken(kv.asKV(), 'ewe', logger)).toMatchObject({
-      kind: 'resolved',
-      match: { key: 'gej', org: 'ghana' },
-    });
+    expect(await resolveRegistryToken(kv.asKV(), 'ewe', logger)).toEqual({ kind: 'none' });
     expect(await resolveRegistryToken(kv.asKV(), 'zzz', logger)).toEqual({ kind: 'none' });
+    // The same language is still found by a name that is not code-shaped.
+    expect(await resolveRegistryToken(kv.asKV(), 'gen-ewe', logger)).toMatchObject({
+      kind: 'resolved',
+      match: { key: 'gej' },
+    });
   });
 });
 
