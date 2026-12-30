@@ -8,6 +8,7 @@ import {
   isRegistryKeyShape,
   matchRegistryName,
   parseRegistryPick,
+  pickListBucket,
   registryPick,
   resolveRegistryKey,
   resolveRegistryToken,
@@ -264,5 +265,11 @@ describe('the pick list in the system prompt', () => {
     expect(prompt).toContain('`@arb` arabic (jordan)');
     expect(prompt).toContain('No language was switched');
     expect(prompt).not.toContain('Unrecognized @language: "arabic"');
+  });
+});
+
+describe('pickListBucket (worker#542)', () => {
+  it('buckets a pick list by size', () => {
+    expect([2, 3, 5, 6, 40].map(pickListBucket)).toEqual(['2', '3-5', '3-5', '6+', '6+']);
   });
 });

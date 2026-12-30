@@ -155,3 +155,9 @@ export async function resolveRegistryToken(
   const match = await resolveRegistryKey(kv, only.key, logger);
   return match ? { kind: 'resolved', match } : { kind: 'none' };
 }
+
+/** worker#542: a pick list's size as a coarse bucket for the logs. */
+export function pickListBucket(count: number): '2' | '3-5' | '6+' {
+  if (count <= 2) return '2';
+  return count <= 5 ? '3-5' : '6+';
+}
