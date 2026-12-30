@@ -105,6 +105,22 @@ describe('registry resolution in chat: codes and names (worker#487 PR B)', () =>
     expect(system).not.toContain(marker(OWNER_A, 'quokkan-north'));
     expect(system).not.toContain(marker(OWNER_B, 'quokkan-south'));
   });
+
+  it('logs a pick list with counts only, never the typed token (worker#542)', async () => {
+    await own(OWNER_A, 'quokkan-north', 'qab', 'Quokkan North');
+    await own(OWNER_B, 'quokkan-south', 'qac', 'Quokkan South');
+    const logSpy = vi.spyOn(console, 'log');
+    await postChatFinal(stub, body('@quokkan which one?'));
+    const lines = logSpy.mock.calls
+      .map((a) => String(a[0]))
+      .filter((l) => l.includes('"language_registry_pick_list"'));
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>;
+    expect(entry.candidate_count).toBe(2);
+    expect(entry.candidate_bucket).toBe('2');
+    expect(lines[0]?.toLowerCase()).not.toContain('quokkan');
+    expect(lines[0]).not.toContain('qab');
+  });
 });
 
 describe('registry resolution in chat: saved picks and stale entries (worker#487 PR B)', () => {
