@@ -148,6 +148,7 @@ import { hasClientHistory, sanitizeClientHistory } from '../utils/history-valida
 import { languageRegistryKey, OrgLanguages, resolveEffectiveLanguage } from '../types/languages.js';
 import {
   parseRegistryPick,
+  pickListBucket,
   registryPick,
   resolveRegistryKey,
   resolveRegistryToken,
@@ -2585,6 +2586,13 @@ export class UserDO {
         };
       }
       if (lookup.kind === 'choices') {
+        // worker#542: counts only, so the logs show how often a pick list
+        // appears without recording what the user typed.
+        const count = lookup.candidates.length;
+        logger.log('language_registry_pick_list', {
+          candidate_count: count,
+          candidate_bucket: pickListBucket(count),
+        });
         const unmatchedTriggers = classified.unmatchedTriggers.map((t, i) =>
           i === index ? { ...t, registryCandidates: lookup.candidates } : t
         );
