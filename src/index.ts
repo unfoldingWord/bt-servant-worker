@@ -1387,7 +1387,9 @@ app.put('/api/v1/admin/orgs/:org/modes/:modeName', async (c) => {
     return c.json({ error: nameError }, 400);
   }
 
-  const body = await c.req.json();
+  // hono 5 types `c.req.json()` as `unknown`. The cast keeps the v4 behaviour:
+  // whatever was sent is spread, and validatePromptMode judges the result.
+  const body = (await c.req.json()) as Record<string, unknown>;
   const modeInput = { ...body, name: modeName };
   const modeError = validatePromptMode(modeInput);
   if (modeError) {
